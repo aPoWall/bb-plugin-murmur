@@ -1,7 +1,7 @@
 // bb-plugin-murmur — панель «Murmur» в левом сайдбаре BB.
 // Слева беседы (непрочитанное, пир, последняя реплика, куда привязана), справа — переписка выбранной беседы,
 // привязка к треду, указание ответственному треду. Сверху — здоровье демона и доставки, автоответчик, пиры.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract, Snapshot, Conversation, Message } from "./server";
 import { Button } from "@/components/ui/button";
@@ -96,6 +96,8 @@ function Detail({ c, s, rpc, reload }: { c: Conversation; s: Snapshot; rpc: Retu
   const [threadInput, setThreadInput] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const endRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { endRef.current?.scrollIntoView({ block: "end" }); }, [msgs]);
   const refresh = useCallback(() => { rpc.call("murmur_messages", { conversationId: c.id, limit: 60 }).then((r) => setMsgs(r.messages)); }, [rpc, c.id]);
   useEffect(() => { refresh(); if (c.unread) rpc.call("murmur_mark_read", { conversationId: c.id }).then(() => reload()); }, [refresh, c.id, c.unread, rpc, reload]);
   useRealtime("murmur-changed", () => refresh());
@@ -128,6 +130,7 @@ function Detail({ c, s, rpc, reload }: { c: Conversation; s: Snapshot; rpc: Retu
             </div>
           </div>
         ))}
+        <div ref={endRef} />
       </div>
       <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (!text.trim()) return; const t = text; setText(""); act(() => rpc.call("murmur_tell", { conversationId: c.id, text: t }), "указание ушло в тред — он отправит с подписью"); }}>
         <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Указание ответственному треду: «ответь, что…», «спроси у него…»" className="flex-1 rounded-md border border-border bg-background px-2 py-1.5 text-xs" />
