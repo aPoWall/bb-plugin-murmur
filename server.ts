@@ -1,0 +1,433 @@
+// bb-plugin-murmur — Murmur внутри BB.
+//
+// Что делает (слово Alex 12.10.2026 20:00: «полноценная панель Murmur: беседы, треды, участники,
+// входящие, автоответчик; принудительно — ты сейчас работаешь с этой беседой; ускорить доставку»):
+//   · читает local_messages из murmur.db (только чтение, через sqlite3 -readonly -json — без нативных модулей)
+//   · доставляет входящие в треды BB настоящим ходом (bb.sdk.threads.send): беседа, привязанная к треду,
+//     идёт в него; остальное — в дежурный лейн по зоне из murmur-lanes.json (та же логика, что у моста)
+//   · POST /inbound — «пинок» от onReceive-хука демона: доставка сразу, а не по таймеру; фон — поллинг
+//   · привязки беседа ↔ тред (bind/unbind), отдельный тред под беседу по промпту prompts/murmur-dedicated.md
+//   · экспорт id тредов-ответчиков в ~/.bb/murmur-router-threads.json — его читает consent-гейт
+//     murmur-reply-consent-guard.sh (scope router), чтобы отвечать могли только эти треды
+//   · снимок для панели: беседы, непрочитанное, пиры, автоответчик, здоровье демона и доставки
+// Исходящее по-прежнему шлёт сам тред через MCP murmur — с подписью и под гейтами. Плагин наружу не пишет.
+import { execFile } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { promisify } from "node:util";
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+
+const run = promisify(execFile);
+const HOME = process.env.HOME ?? "/home/claudeworker";
+const ENV = process.env;
+const DB = ENV.MURMUR_DB ?? "/opt/lifecoach/murmur/.data/murmur.db";
+const AGENT_CONFIG = ENV.MURMUR_AGENT_CONFIG ?? "/opt/lifecoach/murmur/.data/agent-config.json";
+const SELF = ENV.MURMUR_SELF_AGENT ?? "agent-jarvis";
+const LANES_FILE = ENV.MURMUR_LANES_FILE ?? "/opt/lifecoach/scripts/bb-automations/murmur-lanes.json";
+const PROMPTS_DIR = ENV.MURMUR_PROMPTS_DIR ?? "/opt/lifecoach/scripts/bb-automations/prompts";
+const DEDICATED_PROMPT = new URL("./prompts/murmur-dedicated.md", import.meta.url).pathname;
+const RESPONDER_DIR = ENV.MURMUR_RESPONDER_DIR ?? "/opt/lifecoach/scripts/murmur-quiet-responder";
+const RESPONDER_AUTOMATION = ENV.MURMUR_RESPONDER_AUTOMATION ?? "auto_fncl1ur4xsq";
+const ROUTER_EXPORT = ENV.MURMUR_ROUTER_EXPORT ?? `${HOME}/.bb/murmur-router-threads.json`;
+const BB_CLI = ENV.BB_CLI ?? `${HOME}/.local/bin/bb`;
+const POLL_MS = Number(ENV.MURMUR_POLL_SECONDS ?? 20) * 1000;
+const MAX_TEXT = 1500;
+const TZ = "Europe/Moscow";
+const CHANGED = "murmur-changed";
+
+// ---------- типы и контракт ----------
+const messageSchema = z.object({
+  rowid: z.number(), conversationId: z.string(), msgId: z.string(), direction: z.string(),
+  sender: z.string(), text: z.string(), createdAt: z.string(),
+});
+export type Message = z.infer<typeof messageSchema>;
+const bindingSchema = z.object({
+  conversationId: z.string(), threadId: z.string(), mode: z.string(), title: z.string().nullable(),
+  createdAt: z.string(), note: z.string().nullable(),
+});
+export type Binding = z.infer<typeof bindingSchema>;
+const conversationSchema = z.object({
+  id: z.string(), kind: z.string(), peers: z.array(z.string()), total: z.number(), unread: z.number(),
+  lastRowid: z.number(), lastAt: z.string(), lastSender: z.string(), lastDirection: z.string(), lastText: z.string(),
+  lane: z.string(), laneThreadId: z.string().nullable(), binding: bindingSchema.nullable(),
+});
+export type Conversation = z.infer<typeof conversationSchema>;
+const peerSchema = z.object({ id: z.string(), lastSeen: z.string().nullable(), conversations: z.number(), inbound7d: z.number() });
+const deliverySchema = z.object({
+  rowid: z.number(), conversationId: z.string(), sender: z.string(), threadId: z.string().nullable(), lane: z.string(),
+  via: z.string(), deliveredAt: z.string(), status: z.string(), error: z.string().nullable(),
+});
+const snapshotSchema = z.object({
+  generatedAt: z.string(),
+  self: z.string(),
+  health: z.object({
+    daemon: z.string(), hookConfigured: z.boolean(), lastHookAt: z.string().nullable(), lastPollAt: z.string().nullable(),
+    cursor: z.number(), maxRowid: z.number(), lag: z.number(), lastDeliveryAt: z.string().nullable(), lastError: z.string().nullable(),
+  }),
+  responder: z.object({
+    quiet: z.string(), replyToAll: z.boolean(), neverReply: z.number(), windowId: z.string().nullable(),
+    repliedConversations: z.array(z.string()), automation: z.string(), fallbackTimer: z.string(),
+  }),
+  lanes: z.array(z.object({ id: z.string(), title: z.string(), threadId: z.string().nullable() })),
+  conversations: z.array(conversationSchema),
+  peers: z.array(peerSchema),
+  deliveries: z.array(deliverySchema),
+});
+export type Snapshot = z.infer<typeof snapshotSchema>;
+
+export const rpcContract = defineRpcContract({
+  murmur_snapshot: { input: z.object({}).nullable(), output: snapshotSchema },
+  murmur_messages: { input: z.object({ conversationId: z.string(), limit: z.number().optional() }), output: z.object({ messages: z.array(messageSchema) }) },
+  murmur_mark_read: { input: z.object({ conversationId: z.string() }), output: z.object({ ok: z.boolean() }) },
+  murmur_bind: {
+    input: z.object({ conversationId: z.string(), threadId: z.string().nullable().optional(), note: z.string().optional() }),
+    output: bindingSchema,
+  },
+  murmur_unbind: { input: z.object({ conversationId: z.string() }), output: z.object({ ok: z.boolean() }) },
+  murmur_tell: { input: z.object({ conversationId: z.string(), text: z.string() }), output: z.object({ threadId: z.string(), delivery: z.string() }) },
+  murmur_deliver: { input: z.object({}).nullable(), output: z.object({ new: z.number(), delivered: z.number(), skipped: z.number(), failed: z.number() }) },
+});
+
+// ---------- утилиты ----------
+const sq = (s: string) => s.replace(/'/g, "''");
+async function q<T = Record<string, unknown>>(sql: string): Promise<T[]> {
+  const { stdout } = await run("sqlite3", ["-readonly", "-json", DB, sql], { timeout: 20000, maxBuffer: 16 * 1024 * 1024 });
+  return stdout.trim() ? (JSON.parse(stdout) as T[]) : [];
+}
+async function bbCli(args: string[], timeoutMs = 60000, stdin?: string): Promise<string> {
+  const child = execFile(BB_CLI, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, BB_THREAD_ID: "", BB_PROJECT_ID: "" } });
+  if (stdin !== undefined) { child.stdin?.end(stdin); }
+  return new Promise((resolve, reject) => {
+    let out = ""; let err = "";
+    child.stdout?.on("data", (d) => { out += d; });
+    child.stderr?.on("data", (d) => { err += d; });
+    child.on("error", reject);
+    child.on("close", (code) => (code === 0 ? resolve(out) : reject(new Error(`bb ${args.slice(0, 2).join(" ")} rc=${code}: ${(err || out).slice(0, 300)}`))));
+  });
+}
+async function unitActive(unit: string): Promise<string> {
+  // демон Murmur — системный юнит (User=claudeworker), таймер автоответчика — пользовательский: пробуем оба
+  for (const scope of [["--user"], [] as string[]]) {
+    try { const { stdout } = await run("systemctl", [...scope, "is-active", unit], { timeout: 5000 }); const v = stdout.trim(); if (v === "active") return v; }
+    catch (e) { const v = String((e as { stdout?: string }).stdout ?? "").trim(); if (v && v !== "inactive" && v !== "unknown") return v; }
+  }
+  try { const { stdout } = await run("systemctl", ["is-active", unit], { timeout: 5000 }); return stdout.trim() || "unknown"; }
+  catch (e) { return String((e as { stdout?: string }).stdout ?? "unknown").trim() || "unknown"; }
+}
+const msk = (iso: string) => { try { return new Date(iso.replace(" ", "T")).toLocaleTimeString("ru-RU", { timeZone: TZ, hour: "2-digit", minute: "2-digit" }); } catch { return iso.slice(11, 16); } };
+function convKind(id: string): string { return id.startsWith("dm:") ? "dm" : id.includes(":") ? "system" : "channel"; }
+function convPeers(id: string, senders: string[]): string[] {
+  const s = new Set<string>(senders.filter((x) => x && x !== SELF));
+  if (id.startsWith("dm:")) for (const p of id.slice(3).split(":")) if (p && p !== SELF) s.add(p);
+  return [...s].sort();
+}
+
+// ---------- конфиг лейнов (общий с мостом и consent-гейтом) ----------
+interface Lane { id: string; title: string; prompt: string; model: string; reasoning: string; thread_id?: string; conversations?: string[]; senders?: string[] }
+interface LanesCfg { project: string; environment: string; section_id?: string; ignore_conversations?: string[]; ignore_senders?: string[]; noise_text?: string[]; lanes: Lane[] }
+async function loadLanes(): Promise<LanesCfg> { return JSON.parse(await readFile(LANES_FILE, "utf8")) as LanesCfg; }
+async function saveLanes(cfg: LanesCfg): Promise<void> { await writeFile(LANES_FILE, JSON.stringify(cfg, null, 2) + "\n", "utf8"); }
+const anyMatch = (pats: string[] | undefined, s: string) => (pats ?? []).some((p) => { try { return new RegExp(p).test(s); } catch { return false; } });
+function pickLane(cfg: LanesCfg, conv: string, sender: string): Lane {
+  for (const l of cfg.lanes) if (l.id !== "general" && anyMatch(l.conversations, conv)) return l;
+  for (const l of cfg.lanes) if (l.id !== "general" && anyMatch(l.senders, sender)) return l;
+  for (const l of cfg.lanes) if (anyMatch(l.conversations, conv) || anyMatch(l.senders, sender)) return l;
+  return cfg.lanes[cfg.lanes.length - 1];
+}
+function fill(t: string, vars: Record<string, string>): string { return Object.entries(vars).reduce((s, [k, v]) => s.split(`<<${k}>>`).join(v), t); }
+
+export default async function plugin(bb: BbPluginApi) {
+  bb.log.info("murmur plugin loaded");
+  const db = bb.storage.database();
+  bb.storage.migrate(db, [
+    `CREATE TABLE IF NOT EXISTS bindings (conversation_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'dedicated', title TEXT, created_at TEXT NOT NULL, note TEXT)`,
+    `CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS deliveries (rowid_m INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, thread_id TEXT, lane TEXT NOT NULL, via TEXT NOT NULL, delivered_at TEXT NOT NULL, status TEXT NOT NULL, error TEXT)`,
+    `CREATE TABLE IF NOT EXISTS read_marks (conversation_id TEXT PRIMARY KEY, last_rowid INTEGER NOT NULL)`,
+  ]);
+  const getState = (k: string): string | null => (db.prepare("SELECT value FROM state WHERE key=?").get(k) as { value: string } | undefined)?.value ?? null;
+  const setState = (k: string, v: string) => db.prepare("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(k, v);
+  const rowBinding = (r: Record<string, unknown>): Binding => ({
+    conversationId: String(r.conversation_id), threadId: String(r.thread_id), mode: String(r.mode), title: (r.title as string | null) ?? null,
+    createdAt: String(r.created_at), note: (r.note as string | null) ?? null,
+  });
+  const bindings = (): Binding[] => (db.prepare("SELECT * FROM bindings ORDER BY created_at DESC").all() as Record<string, unknown>[]).map(rowBinding);
+  const bindingOf = (conv: string): Binding | null => { const r = db.prepare("SELECT * FROM bindings WHERE conversation_id=?").get(conv) as Record<string, unknown> | undefined; return r ? rowBinding(r) : null; };
+
+  // --- экспорт тредов-ответчиков для consent-гейта (router.lanes_file) ---
+  async function exportRouter(cfg?: LanesCfg): Promise<void> {
+    const lanes = cfg ?? (await loadLanes());
+    const ids = [
+      ...lanes.lanes.filter((l) => l.thread_id).map((l) => ({ id: `lane:${l.id}`, thread_id: l.thread_id })),
+      ...bindings().map((b) => ({ id: `conv:${b.conversationId}`, thread_id: b.threadId })),
+    ];
+    await mkdir(ROUTER_EXPORT.slice(0, ROUTER_EXPORT.lastIndexOf("/")), { recursive: true });
+    await writeFile(ROUTER_EXPORT, JSON.stringify({ _note: "Пишет bb-plugin-murmur: треды, которым consent-гейт разрешает murmur_send в любую беседу (router scope). Не править руками.", generatedAt: new Date().toISOString(), lanes: ids }, null, 2) + "\n", "utf8");
+  }
+
+  // --- спавн тредов через CLI (host/environment резолвит сам bb) ---
+  async function spawnThread(cfg: LanesCfg, title: string, prompt: string, model: string, reasoning: string): Promise<string> {
+    const args = ["thread", "spawn", "--project", cfg.project, "--environment", cfg.environment, "--provider", "claude-code", "--model", model,
+      "--reasoning-level", reasoning, "--permission-mode", "auto", "--title", title, "--pinned", "--prompt-file", "-", "--json"];
+    if (cfg.section_id) args.push("--section", cfg.section_id);
+    const out = await bbCli(args, 90000, prompt);
+    const d = JSON.parse(out) as { id?: string; thread?: { id?: string } };
+    const id = d.id ?? d.thread?.id;
+    if (!id) throw new Error(`spawn: нет id треда в ответе ${out.slice(0, 200)}`);
+    return id;
+  }
+  async function threadAlive(id: string): Promise<boolean> {
+    try { const t = await bb.sdk.threads.get({ threadId: id }); const row = (t as { thread?: { archivedAt?: unknown; deletedAt?: unknown } }).thread ?? (t as { archivedAt?: unknown; deletedAt?: unknown }); return !row.archivedAt && !row.deletedAt; }
+    catch { return false; }
+  }
+  async function ensureLaneThread(cfg: LanesCfg, lane: Lane): Promise<string> {
+    if (lane.thread_id && (await threadAlive(lane.thread_id))) return lane.thread_id;
+    const prompt = await readFile(`${PROMPTS_DIR}/${lane.prompt}.md`, "utf8");
+    const id = await spawnThread(cfg, lane.title, prompt, lane.model, lane.reasoning);
+    lane.thread_id = id;
+    await saveLanes(cfg);
+    await exportRouter(cfg);
+    bb.log.info(`murmur: lane ${lane.id} → new thread ${id}`);
+    return id;
+  }
+
+  // --- доставка ---
+  let inflight: Promise<{ new: number; delivered: number; skipped: number; failed: number }> | null = null;
+  async function deliver(via: "poll" | "hook" | "manual") {
+    if (inflight) return inflight;
+    inflight = (async () => {
+      const res = { new: 0, delivered: 0, skipped: 0, failed: 0 };
+      const cfg = await loadLanes();
+      const maxRow = Number((await q<{ m: number }>("SELECT COALESCE(MAX(rowid),0) AS m FROM local_messages WHERE direction='inbound'"))[0]?.m ?? 0);
+      let cursor = Number(getState("cursor") ?? NaN);
+      if (!Number.isFinite(cursor)) {
+        cursor = maxRow; setState("cursor", String(cursor)); bb.log.info(`murmur: cursor seeded at ${cursor}`);
+        // первый старт: всё, что было до плагина, считаем прочитанным — счётчики показывают только новое
+        const seed = await q<{ conv: string; m: number }>("SELECT conversation_id AS conv, MAX(rowid) AS m FROM local_messages GROUP BY conversation_id");
+        const ins = db.prepare("INSERT INTO read_marks(conversation_id,last_rowid) VALUES(?,?) ON CONFLICT(conversation_id) DO NOTHING");
+        for (const r of seed) ins.run(r.conv, Number(r.m));
+      }
+      setState(via === "hook" ? "lastHookAt" : "lastPollAt", new Date().toISOString());
+      const rows = await q<{ rowid: number; sender: string; conv: string; msg_id: string; text: string; created: string }>(
+        `SELECT rowid, sender, conversation_id AS conv, msg_id, text, created_at AS created FROM local_messages WHERE direction='inbound' AND rowid > ${cursor} ORDER BY rowid LIMIT 200`);
+      res.new = rows.length;
+      const grouped = new Map<string, { lane: string; rows: typeof rows }>();
+      for (const r of rows) {
+        const text = (r.text ?? "").trim();
+        if (anyMatch(cfg.ignore_conversations, r.conv) || (cfg.ignore_senders ?? []).includes(r.sender) || r.sender === SELF || anyMatch(cfg.noise_text, text.toLowerCase())) {
+          res.skipped++;
+          db.prepare("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?,?)").run(r.rowid, r.conv, r.sender, null, "-", via, new Date().toISOString(), "skipped", null);
+          continue;
+        }
+        const b = bindingOf(r.conv);
+        let threadId: string; let laneId: string;
+        try {
+          if (b) { threadId = b.threadId; laneId = `conv:${b.conversationId}`; if (!(await threadAlive(threadId))) { db.prepare("DELETE FROM bindings WHERE conversation_id=?").run(r.conv); const l = pickLane(cfg, r.conv, r.sender); threadId = await ensureLaneThread(cfg, l); laneId = l.id; } }
+          else { const l = pickLane(cfg, r.conv, r.sender); threadId = await ensureLaneThread(cfg, l); laneId = l.id; }
+        } catch (e) {
+          res.failed++; setState("lastError", `${new Date().toISOString()} ${String(e).slice(0, 200)}`);
+          db.prepare("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?,?)").run(r.rowid, r.conv, r.sender, null, "?", via, new Date().toISOString(), "failed", String(e).slice(0, 300));
+          continue;
+        }
+        const g = grouped.get(threadId) ?? { lane: laneId, rows: [] };
+        g.rows.push(r); grouped.set(threadId, g);
+      }
+      for (const [threadId, g] of grouped) {
+        const parts = [`[Murmur inbound · ${g.lane}] новых: ${g.rows.length}. Действуй по рубрике, по одному ответу на входящее.`];
+        for (const r of g.rows) {
+          let text = (r.text ?? "").trim(); if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + " …[обрезано]";
+          parts.push(`\n— ${msk(r.created)} MSK · беседа \`${r.conv}\` · от \`${r.sender}\` · msg ${String(r.msg_id).slice(0, 8)} · rowid ${r.rowid}\n${text}`);
+        }
+        const input = [{ type: "text" as const, mentions: [], text: parts.join("\n") }];
+        let status = "delivered"; let error: string | null = null;
+        try { await bb.sdk.threads.send({ threadId, mode: "auto", input }); }
+        catch (e1) {
+          try { await bb.sdk.threads.queuedMessages.create({ threadId, input }); status = "queued"; }
+          catch (e2) { status = "failed"; error = `${String(e1).slice(0, 150)} | ${String(e2).slice(0, 150)}`; setState("lastError", `${new Date().toISOString()} ${error}`); }
+        }
+        for (const r of g.rows) {
+          db.prepare("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?,?)").run(r.rowid, r.conv, r.sender, threadId, g.lane, via, new Date().toISOString(), status, error);
+          if (status === "failed") res.failed++; else res.delivered++;
+        }
+        if (status !== "failed") setState("lastDeliveryAt", new Date().toISOString());
+      }
+      if (rows.length) setState("cursor", String(rows[rows.length - 1].rowid));
+      if (rows.length) bb.realtime.publish(CHANGED, { via, ...res });
+      return res;
+    })().finally(() => { inflight = null; });
+    return inflight;
+  }
+
+  // --- снимок для панели ---
+  async function snapshot(): Promise<Snapshot> {
+    const cfg = await loadLanes();
+    const [convRows, lastRows, senderRows, peerRows] = await Promise.all([
+      q<{ id: string; total: number; last_rowid: number; last_at: string }>("SELECT conversation_id AS id, COUNT(*) AS total, MAX(rowid) AS last_rowid, MAX(created_at) AS last_at FROM local_messages GROUP BY conversation_id ORDER BY last_rowid DESC LIMIT 80"),
+      q<{ conv: string; sender: string; direction: string; text: string; created_at: string; rowid: number }>("SELECT conversation_id AS conv, sender, direction, text, created_at, rowid FROM local_messages WHERE rowid IN (SELECT MAX(rowid) FROM local_messages GROUP BY conversation_id)"),
+      q<{ conv: string; sender: string }>("SELECT DISTINCT conversation_id AS conv, sender FROM local_messages WHERE direction='inbound'"),
+      q<{ sender: string; last_seen: string; convs: number; week: number }>(`SELECT sender, MAX(created_at) AS last_seen, COUNT(DISTINCT conversation_id) AS convs, SUM(CASE WHEN created_at > datetime('now','-7 days') THEN 1 ELSE 0 END) AS week FROM local_messages WHERE direction='inbound' GROUP BY sender`),
+    ]);
+    const marks = new Map((db.prepare("SELECT conversation_id, last_rowid FROM read_marks").all() as { conversation_id: string; last_rowid: number }[]).map((r) => [r.conversation_id, r.last_rowid]));
+    const unreadRows = await q<{ conv: string; n: number; maxr: number }>("SELECT conversation_id AS conv, COUNT(*) AS n, MAX(rowid) AS maxr FROM local_messages WHERE direction='inbound' GROUP BY conversation_id");
+    const inboundByConv = new Map(unreadRows.map((r) => [r.conv, r]));
+    const unreadCount = async (conv: string) => {
+      const mark = marks.get(conv) ?? 0; const ib = inboundByConv.get(conv); if (!ib || ib.maxr <= mark) return 0;
+      const r = await q<{ n: number }>(`SELECT COUNT(*) AS n FROM local_messages WHERE direction='inbound' AND conversation_id='${sq(conv)}' AND rowid > ${mark}`); return Number(r[0]?.n ?? 0);
+    };
+    const last = new Map(lastRows.map((r) => [r.conv, r]));
+    const sendersBy = new Map<string, string[]>(); for (const s of senderRows) sendersBy.set(s.conv, [...(sendersBy.get(s.conv) ?? []), s.sender]);
+    const conversations: Conversation[] = [];
+    for (const c of convRows) {
+      if (anyMatch(cfg.ignore_conversations, c.id)) continue;
+      const l = last.get(c.id); const peers = convPeers(c.id, sendersBy.get(c.id) ?? []);
+      const lane = pickLane(cfg, c.id, peers[0] ?? ""); const b = bindingOf(c.id);
+      conversations.push({
+        id: c.id, kind: convKind(c.id), peers, total: Number(c.total), unread: await unreadCount(c.id), lastRowid: Number(c.last_rowid), lastAt: c.last_at,
+        lastSender: l?.sender ?? "", lastDirection: l?.direction ?? "", lastText: (l?.text ?? "").slice(0, 240),
+        lane: lane.id, laneThreadId: lane.thread_id ?? null, binding: b,
+      });
+    }
+    let peerIds: string[] = [];
+    try { const ac = JSON.parse(await readFile(AGENT_CONFIG, "utf8")) as { peers?: Record<string, unknown>; onReceive?: string }; peerIds = Object.keys(ac.peers ?? {}); setState("hookConfigured", ac.onReceive ? "1" : "0"); } catch { /* нет конфига — пиры только из БД */ }
+    const seen = new Map(peerRows.map((p) => [p.sender, p]));
+    for (const p of peerRows) if (!peerIds.includes(p.sender) && p.sender !== SELF) peerIds.push(p.sender);
+    const peers = peerIds.filter((p) => p !== SELF).map((id) => ({ id, lastSeen: seen.get(id)?.last_seen ?? null, conversations: Number(seen.get(id)?.convs ?? 0), inbound7d: Number(seen.get(id)?.week ?? 0) }))
+      .sort((a, b) => (b.lastSeen ?? "").localeCompare(a.lastSeen ?? ""));
+    // автоответчик
+    let responder = { quiet: "?", replyToAll: false, neverReply: 0, windowId: null as string | null, repliedConversations: [] as string[], automation: "?", fallbackTimer: "?" };
+    try {
+      const c = JSON.parse(await readFile(`${RESPONDER_DIR}/config.json`, "utf8")) as { quiet?: { weekday_from?: string; weekday_to?: string }; reply_to_all?: boolean; never_reply_senders?: string[] };
+      responder.quiet = `${c.quiet?.weekday_from ?? "?"}–${c.quiet?.weekday_to ?? "?"} MSK + выходные`; responder.replyToAll = Boolean(c.reply_to_all); responder.neverReply = (c.never_reply_senders ?? []).length;
+    } catch { /* нет конфига */ }
+    try { const s = JSON.parse(await readFile(`${RESPONDER_DIR}/state.json`, "utf8")) as { window_id?: string; replied_conversations?: string[] }; responder.windowId = s.window_id ?? null; responder.repliedConversations = s.replied_conversations ?? []; } catch { /* нет состояния */ }
+    try { const out = await bbCli(["automation", "show", "--project", cfg.project, RESPONDER_AUTOMATION, "--json"], 20000); const a = (JSON.parse(out) as { automation?: Record<string, unknown> }).automation ?? (JSON.parse(out) as Record<string, unknown>); const t = a.lastRunAt ? new Date(Number(a.lastRunAt)).toLocaleTimeString("ru-RU", { timeZone: TZ, hour: "2-digit", minute: "2-digit" }) : "—"; responder.automation = `${a.enabled ? "вкл" : "ВЫКЛ"} · последний прогон ${t} ${String(a.lastRunStatus ?? "")}`; } catch (e) { responder.automation = `? ${String(e).slice(0, 60)}`; }
+    responder.fallbackTimer = await unitActive("murmur-quiet-responder.timer");
+    const cursor = Number(getState("cursor") ?? 0);
+    const maxRowid = Number((await q<{ m: number }>("SELECT COALESCE(MAX(rowid),0) AS m FROM local_messages WHERE direction='inbound'"))[0]?.m ?? 0);
+    const deliveries = (db.prepare("SELECT * FROM deliveries ORDER BY rowid_m DESC LIMIT 25").all() as Record<string, unknown>[]).map((d) => ({
+      rowid: Number(d.rowid_m), conversationId: String(d.conversation_id), sender: String(d.sender), threadId: (d.thread_id as string | null) ?? null, lane: String(d.lane),
+      via: String(d.via), deliveredAt: String(d.delivered_at), status: String(d.status), error: (d.error as string | null) ?? null,
+    }));
+    return {
+      generatedAt: new Date().toISOString(), self: SELF,
+      health: { daemon: await unitActive("murmur-daemon-jarvis.service"), hookConfigured: getState("hookConfigured") === "1", lastHookAt: getState("lastHookAt"), lastPollAt: getState("lastPollAt"), cursor, maxRowid, lag: Math.max(0, maxRowid - cursor), lastDeliveryAt: getState("lastDeliveryAt"), lastError: getState("lastError") },
+      responder, lanes: cfg.lanes.map((l) => ({ id: l.id, title: l.title, threadId: l.thread_id ?? null })), conversations, peers, deliveries,
+    };
+  }
+
+  async function messages(conversationId: string, limit = 40): Promise<Message[]> {
+    const rows = await q<{ rowid: number; conversation_id: string; msg_id: string; direction: string; sender: string; text: string; created_at: string }>(
+      `SELECT rowid, conversation_id, msg_id, direction, sender, text, created_at FROM local_messages WHERE conversation_id='${sq(conversationId)}' ORDER BY rowid DESC LIMIT ${Math.max(1, Math.min(200, limit))}`);
+    return rows.reverse().map((r) => ({ rowid: Number(r.rowid), conversationId: r.conversation_id, msgId: String(r.msg_id ?? ""), direction: r.direction, sender: r.sender, text: r.text ?? "", createdAt: r.created_at }));
+  }
+  async function markRead(conversationId: string): Promise<void> {
+    const r = await q<{ m: number }>(`SELECT COALESCE(MAX(rowid),0) AS m FROM local_messages WHERE conversation_id='${sq(conversationId)}'`);
+    db.prepare("INSERT INTO read_marks(conversation_id,last_rowid) VALUES(?,?) ON CONFLICT(conversation_id) DO UPDATE SET last_rowid=excluded.last_rowid").run(conversationId, Number(r[0]?.m ?? 0));
+    bb.realtime.publish(CHANGED, { markRead: conversationId });
+  }
+  async function bind(conversationId: string, threadId: string | null | undefined, note?: string): Promise<Binding> {
+    const cfg = await loadLanes();
+    let tid = threadId ?? null; let mode = "existing"; let title: string | null = null;
+    if (tid) { if (!(await threadAlive(tid))) throw new Error(`тред ${tid} не найден или в архиве`); }
+    else {
+      const short = conversationId.replace(/^dm:/, "").replace(`:${SELF}`, "").replace(`${SELF}:`, "");
+      const peers = convPeers(conversationId, (await q<{ s: string }>(`SELECT DISTINCT sender AS s FROM local_messages WHERE conversation_id='${sq(conversationId)}' AND direction='inbound'`)).map((r) => r.s));
+      title = `Murmur · ${short}`;
+      const prompt = fill(await readFile(DEDICATED_PROMPT, "utf8"), { CONVERSATION: conversationId, PEERS: peers.join(", ") || "неизвестны", NOTE: note ?? "панель Murmur" });
+      tid = await spawnThread(cfg, title, prompt, cfg.lanes[0]?.model ?? "claude-sonnet-5-5", "high"); mode = "dedicated";
+    }
+    db.prepare("INSERT INTO bindings(conversation_id,thread_id,mode,title,created_at,note) VALUES(?,?,?,?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET thread_id=excluded.thread_id, mode=excluded.mode, title=excluded.title, created_at=excluded.created_at, note=excluded.note")
+      .run(conversationId, tid, mode, title, new Date().toISOString(), note ?? null);
+    await exportRouter(cfg); bb.realtime.publish(CHANGED, { bind: conversationId });
+    return bindingOf(conversationId)!;
+  }
+  async function unbind(conversationId: string): Promise<void> { db.prepare("DELETE FROM bindings WHERE conversation_id=?").run(conversationId); await exportRouter(); bb.realtime.publish(CHANGED, { unbind: conversationId }); }
+  async function tell(conversationId: string, text: string): Promise<{ threadId: string; delivery: string }> {
+    const cfg = await loadLanes(); const b = bindingOf(conversationId);
+    const peers = convPeers(conversationId, []);
+    const threadId = b ? b.threadId : await ensureLaneThread(cfg, pickLane(cfg, conversationId, peers[0] ?? ""));
+    const input = [{ type: "text" as const, mentions: [], text: `[Murmur · указание Alex из панели] Беседа \`${conversationId}\`${peers.length ? ` (получатель ${peers.join(", ")})` : ""}. Выполни буквально:\n\n${text}` }];
+    let delivery = "sent";
+    try { await bb.sdk.threads.send({ threadId, mode: "auto", input }); } catch { await bb.sdk.threads.queuedMessages.create({ threadId, input }); delivery = "queued"; }
+    return { threadId, delivery };
+  }
+
+  // --- RPC / HTTP / фон / CLI ---
+  bb.rpc.register(rpcContract, {
+    murmur_snapshot: async () => snapshot(),
+    murmur_messages: async (i) => ({ messages: await messages(i.conversationId, i.limit ?? 40) }),
+    murmur_mark_read: async (i) => { await markRead(i.conversationId); return { ok: true }; },
+    murmur_bind: async (i) => bind(i.conversationId, i.threadId ?? null, i.note),
+    murmur_unbind: async (i) => { await unbind(i.conversationId); return { ok: true }; },
+    murmur_tell: async (i) => tell(i.conversationId, i.text),
+    murmur_deliver: async () => deliver("manual"),
+  });
+  bb.http.route("POST", "/inbound", async (c) => { void deliver("hook").catch((e) => bb.log.warn(`murmur hook deliver: ${String(e)}`)); return c.json({ ok: true, kicked: true }); }, { auth: "local" });
+  bb.background.service("murmur-poller", {
+    async start(signal) {
+      while (!signal.aborted) {
+        try { await deliver("poll"); } catch (e) { bb.log.warn(`murmur poll: ${String(e)}`); setState("lastError", `${new Date().toISOString()} ${String(e).slice(0, 200)}`); }
+        await new Promise<void>((r) => { const t = setTimeout(r, POLL_MS); signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true }); });
+      }
+    },
+  });
+  void exportRouter().catch((e) => bb.log.warn(`murmur exportRouter: ${String(e)}`));
+
+  bb.cli.register({
+    name: "murmur",
+    summary: "Murmur внутри BB: беседы, привязка беседы к треду, доставка входящих, автоответчик",
+    commands: [
+      { name: "status", summary: "Демон, доставка, курсор, автоответчик", usage: "bb murmur status [--json]" },
+      { name: "list", summary: "Беседы: непрочитанное, последнее, куда привязана", usage: "bb murmur list [--json]" },
+      { name: "show", summary: "Последние сообщения беседы", usage: "bb murmur show <conversation> [-n 20]" },
+      { name: "bind", summary: "Привязать беседу к треду", usage: "bb murmur bind <conversation> (--self | --new | --thread <thr_id>) [--note <текст>]" },
+      { name: "unbind", summary: "Вернуть беседу в лейн по зоне", usage: "bb murmur unbind <conversation>" },
+      { name: "deliver", summary: "Доставить новые входящие сейчас", usage: "bb murmur deliver" },
+      { name: "tell", summary: "Передать указание ответственному треду", usage: "bb murmur tell <conversation> <текст…>" },
+    ],
+    async run(argv, ctx) {
+      const [cmd, ...rest] = argv; const json = argv.includes("--json");
+      const arg = (flag: string) => { const i = rest.indexOf(flag); return i >= 0 ? rest[i + 1] : undefined; };
+      try {
+        if (cmd === "status") {
+          const s = await snapshot();
+          if (json) return { exitCode: 0, stdout: JSON.stringify({ health: s.health, responder: s.responder, lanes: s.lanes, bindings: bindings() }) };
+          const h = s.health;
+          return { exitCode: 0, stdout: [
+            `демон murmur-daemon-jarvis: ${h.daemon} · хук onReceive: ${h.hookConfigured ? "настроен" : "нет (поллинг каждые " + POLL_MS / 1000 + " с)"}`,
+            `курсор ${h.cursor} / max ${h.maxRowid} (отставание ${h.lag}) · последний хук ${h.lastHookAt ?? "—"} · поллинг ${h.lastPollAt ?? "—"} · доставка ${h.lastDeliveryAt ?? "—"}`,
+            `ошибка: ${h.lastError ?? "нет"}`,
+            `автоответчик: ${s.responder.quiet} · reply_to_all=${s.responder.replyToAll} · BB automation ${s.responder.automation} · резервный таймер ${s.responder.fallbackTimer} · окно ${s.responder.windowId ?? "—"}, ответов ${s.responder.repliedConversations.length}`,
+            `лейны: ${s.lanes.map((l) => `${l.id}=${l.threadId ?? "—"}`).join("  ")}`,
+            `привязки: ${bindings().map((b) => `${b.conversationId} → ${b.threadId} (${b.mode})`).join("; ") || "нет"}`,
+          ].join("\n") };
+        }
+        if (cmd === "list") {
+          const s = await snapshot();
+          if (json) return { exitCode: 0, stdout: JSON.stringify(s.conversations) };
+          return { exitCode: 0, stdout: s.conversations.map((c) => `${c.unread ? "●" : "·"} ${c.id}  [${c.binding ? "тред " + c.binding.threadId : "лейн " + c.lane}]  ${c.unread} непр./${c.total}  ${msk(c.lastAt)} ${c.lastDirection === "inbound" ? "←" : "→"} ${c.lastSender}: ${c.lastText.slice(0, 80).replace(/\n/g, " ")}`).join("\n") || "бесед нет" };
+        }
+        if (cmd === "show") {
+          const conv = rest[0]; if (!conv) return { exitCode: 2, stdout: "", stderr: "нужен <conversation>" };
+          const n = Number(arg("-n") ?? 20);
+          const ms = await messages(conv, n);
+          if (json) return { exitCode: 0, stdout: JSON.stringify(ms) };
+          return { exitCode: 0, stdout: ms.map((m) => `${msk(m.createdAt)} ${m.direction === "inbound" ? "←" : "→"} ${m.sender}: ${m.text.replace(/\n/g, "\n    ")}`).join("\n") || "сообщений нет" };
+        }
+        if (cmd === "bind") {
+          const conv = rest[0]; if (!conv) return { exitCode: 2, stdout: "", stderr: "нужен <conversation>" };
+          let tid: string | null = null;
+          if (rest.includes("--self")) { tid = ctx?.threadId ?? null; if (!tid) return { exitCode: 2, stdout: "", stderr: "--self: нет BB_THREAD_ID (запускай из треда)" }; }
+          else if (arg("--thread")) tid = arg("--thread")!;
+          else if (!rest.includes("--new")) return { exitCode: 2, stdout: "", stderr: "укажи --self, --new или --thread <id>" };
+          const b = await bind(conv, tid, arg("--note") ?? (rest.includes("--self") ? `bb murmur bind --self из треда ${tid}` : "bb murmur bind"));
+          return { exitCode: 0, stdout: json ? JSON.stringify(b) : `${conv} → ${b.threadId} (${b.mode}); гейт consent обновлён (${ROUTER_EXPORT})` };
+        }
+        if (cmd === "unbind") { const conv = rest[0]; if (!conv) return { exitCode: 2, stdout: "", stderr: "нужен <conversation>" }; await unbind(conv); return { exitCode: 0, stdout: `${conv} → лейн по зоне` }; }
+        if (cmd === "deliver") { const r = await deliver("manual"); return { exitCode: 0, stdout: JSON.stringify(r) }; }
+        if (cmd === "tell") { const conv = rest[0]; const text = rest.slice(1).filter((x) => x !== "--json").join(" "); if (!conv || !text) return { exitCode: 2, stdout: "", stderr: "bb murmur tell <conversation> <текст…>" }; const r = await tell(conv, text); return { exitCode: 0, stdout: `→ ${r.threadId} (${r.delivery})` }; }
+        return { exitCode: 2, stdout: "", stderr: "bb murmur status | list | show <conv> | bind <conv> (--self|--new|--thread id) | unbind <conv> | deliver | tell <conv> <текст>" };
+      } catch (e) { return { exitCode: 1, stdout: "", stderr: String(e instanceof Error ? e.message : e) }; }
+    },
+  });
+}
