@@ -72,7 +72,7 @@ function Peers({ s }: { s: Snapshot }) {
 }
 
 function ConvRow({ c, self, selected, onSelect }: { c: Conversation; self: string; selected: boolean; onSelect: () => void }) {
-  const where = c.binding ? `тред ${c.binding.mode === "dedicated" ? "свой" : c.binding.threadId.slice(-6)}` : `лейн ${c.lane}`;
+  const where = c.binding ? `тред ${c.binding.mode === "dedicated" ? "свой" : c.binding.threadId.slice(-6)}` : c.session ? `сессия ${c.session.threadId.slice(-6)}` : `лейн ${c.lane}`;
   return (
     <button onClick={onSelect} className={`w-full rounded-md border px-2 py-1.5 text-left hover:bg-accent ${selected ? "border-primary bg-accent" : "border-transparent"}`}>
       <div className="flex items-center justify-between gap-2">
@@ -83,7 +83,7 @@ function ConvRow({ c, self, selected, onSelect }: { c: Conversation; self: strin
         <span className="truncate text-[11px] text-muted-foreground">{c.lastDirection === "inbound" ? "←" : "→"} {c.lastText.replace(/\s+/g, " ")}</span>
         <span className="flex shrink-0 items-center gap-1">
           {c.unread ? <span className="rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground">{c.unread}</span> : null}
-          <span className={`rounded px-1 text-[10px] ${c.binding ? "bg-emerald-600/15 text-emerald-700" : "bg-muted text-muted-foreground"}`}>{where}</span>
+          <span className={`rounded px-1 text-[10px] ${c.binding ? "bg-emerald-600/15 text-emerald-700" : c.session ? "bg-sky-600/15 text-sky-700" : "bg-muted text-muted-foreground"}`}>{where}</span>
         </span>
       </div>
     </button>
@@ -102,13 +102,13 @@ function Detail({ c, s, rpc, reload }: { c: Conversation; s: Snapshot; rpc: Retu
   useEffect(() => { refresh(); if (c.unread) rpc.call("murmur_mark_read", { conversationId: c.id }).then(() => reload()); }, [refresh, c.id, c.unread, rpc, reload]);
   useRealtime("murmur-changed", () => refresh());
   const act = async (fn: () => Promise<unknown>, done: string) => { setBusy(true); try { await fn(); setNote(done); reload(); } catch (e) { setNote(`ошибка: ${e instanceof Error ? e.message : String(e)}`); } finally { setBusy(false); } };
-  const threadId = c.binding?.threadId ?? c.laneThreadId;
+  const threadId = c.binding?.threadId ?? c.session?.threadId ?? c.laneThreadId;
   return (
     <section className="flex min-h-0 flex-1 flex-col gap-2">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-sm font-semibold">{c.kind === "dm" ? "" : "#"}{shortConv(c.id, s.self)} <span className="font-mono text-[10px] text-muted-foreground">{c.id}</span></h2>
-          <p className="text-[11px] text-muted-foreground">участники: {c.peers.join(", ") || "—"} · сообщений {c.total} · {c.binding ? `свой тред (${c.binding.mode}), привязано ${fmt(c.binding.createdAt)}${c.binding.note ? ` — ${c.binding.note}` : ""}` : `лейн «${c.lane}»`}</p>
+          <p className="text-[11px] text-muted-foreground">участники: {c.peers.join(", ") || "—"} · сообщений {c.total} · {c.binding ? `свой тред (${c.binding.mode}), привязано ${fmt(c.binding.createdAt)}${c.binding.note ? ` — ${c.binding.note}` : ""}` : c.session ? `сессия ${c.session.threadId} — последней писала сюда ${fmt(c.session.at)} (${c.session.src}), входящие идут ей` : `лейн «${c.lane}»`}</p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {threadId ? <a href={`/threads/${threadId}`} className="rounded-md border border-border px-2 py-1 text-xs hover:bg-accent">Открыть тред</a> : null}
@@ -175,7 +175,7 @@ function MurmurPage() {
               <li><b>Свой тред</b> — беседа переходит в отдельный закреплённый тред: он работает только с ней и отвечает сам по рубрике A/B/C/D.</li>
               <li><b>Привязать</b> к существующему треду (например, к текущему рабочему) — «ты сейчас работаешь с этой беседой».</li>
               <li><b>В тред</b> — указание ответственному треду: он отправит в Murmur с подписью и под гейтами. Панель сама наружу не пишет.</li>
-              <li>Непривязанные беседы идут в дежурные лейны по зоне: {snap?.lanes.map((l) => l.id).join(" / ")}.</li>
+              <li>Порядок: привязка → сессия, которая последней писала в беседу (из архива поднимается) → дежурный лейн по зоне: {snap?.lanes.map((l) => l.id).join(" / ")}; лейну прикладываются кандидаты-сессии из папок.</li>
             </ul>
             {snap?.deliveries.length ? (
               <div className="mt-3">
