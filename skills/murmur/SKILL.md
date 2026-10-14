@@ -5,9 +5,14 @@ description: Панель и маршрутизатор Murmur внутри BB �
 
 # bb murmur — Murmur внутри BB
 
-Входящие Murmur плагин доставляет в треды BB сам: беседа, привязанная к треду, идёт в этот тред;
-остальное — в дежурный лейн по зоне (`murmur-lanes.json`: AIM / ServerPilot / Общее). Исходящее
-по-прежнему отправляет сам тред через `mcp__murmur__murmur_send` — с подписью и под гейтами.
+Входящие Murmur плагин доставляет в треды BB сам, по порядку:
+1. беседа привязана к треду (`bind`) — в этот тред (DM сверяется без учёта порядка участников);
+2. в беседу последним писал тред BB (≤72 ч, журнал `~/.bb/murmur-affinity.jsonl` пишет хук после
+   `murmur_send`, Codex/Pi — `bb murmur claim`) — в этот тред; из архива он поднимается сам;
+3. иначе — дежурный лейн по зоне (`murmur-lanes.json`: AIM / ServerPilot / Общее, папка «Murmur»);
+   к пачке прикладываются «кандидаты-сессии» из папок, лейн пересылает им по рубрике E.
+Исходящее по-прежнему отправляет сам тред через `mcp__murmur__murmur_send` — с подписью и под гейтами.
+В треде BB watcher Murmur и поллинг inbox не нужны: ответ на твоё письмо придёт сюда новым ходом.
 
 ```sh
 bb murmur status                       # демон, доставка (хук/поллинг), курсор, автоответчик
@@ -17,6 +22,9 @@ bb murmur bind <conversation> --self   # ЭТОТ тред берёт бесед
 bb murmur bind <conversation> --new    # завести отдельный закреплённый тред под беседу
 bb murmur bind <conversation> --thread <thr_id>
 bb murmur unbind <conversation>        # беседа возвращается в лейн по зоне
+bb murmur claim <conversation> [--thread <thr>]  # сессия берёт беседу (Codex/Pi, или лейн отдаёт её сессии)
+bb murmur release <conversation>       # сессия отпускает беседу — письма снова в лейн
+bb murmur route <conversation> [--from <sender>]  # куда пойдёт входящее сейчас (сухой прогон)
 bb murmur deliver                      # доставить новое прямо сейчас (обычно не нужно)
 bb murmur tell <conversation> <текст>  # передать тексту ответственному треду как указание
 ```
