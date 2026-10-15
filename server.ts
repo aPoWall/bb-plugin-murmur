@@ -50,6 +50,27 @@ const CANDIDATE_DAYS = Number(ENV.MURMUR_CANDIDATE_DAYS ?? 7);
 const FOLDERS_PLUGIN = "project-folders";
 const ZONE_HOURS = Number(ENV.MURMUR_ZONE_HOURS ?? 12);        // сессия зоны — живая Claude-сессия папки зоны за N часов
 const ZONE_BIND_HOURS = Number(ENV.MURMUR_ZONE_BIND_HOURS ?? 72); // привязка беседы к сессии зоны живёт N часов от последней активности
+// Тихие часы (слово Alex 16.10.2026 00:28: «автоответчик… в 10 вечера и до утра всем давать отбойники… пол первого ночи
+// мур-мур агенты ебашут»). Окно и список своих — из config.json автоответчика, один источник правды: отбойник шлёт он,
+// а плагин в окне не будит треды письмами внешних пиров — копит их (deliveries.status='held') и отдаёт пачкой после
+// окна. Свои воркеры (never_reply_senders) идут как обычно. Выключить — MURMUR_QUIET_HOLD=0.
+const QUIET_HOLD = ENV.MURMUR_QUIET_HOLD !== "0";
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]; // 0=Пн, как datetime.weekday() у автоответчика
+
+async function quietState(now = new Date()): Promise<{ quiet: boolean; own: Set<string> }> {
+  try {
+    const c = JSON.parse(await readFile(`${RESPONDER_DIR}/config.json`, "utf8")) as { timezone?: string; quiet?: { weekday_from?: string; weekday_to?: string; all_day_weekdays?: number[] }; never_reply_senders?: string[] };
+    const own = new Set([SELF, ...(c.never_reply_senders ?? [])]);
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: c.timezone ?? TZ, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+      .formatToParts(now).map((x) => [x.type, x.value]));
+    if ((c.quiet?.all_day_weekdays ?? []).includes(WEEKDAYS.indexOf(p.weekday))) return { quiet: true, own };
+    const mins = (s?: string) => { const [h, m] = (s ?? "").split(":").map(Number); return Number.isFinite(h) ? h * 60 + (m || 0) : NaN; };
+    const t = Number(p.hour) * 60 + Number(p.minute);
+    const from = mins(c.quiet?.weekday_from), to = mins(c.quiet?.weekday_to);
+    if (!Number.isFinite(from) || !Number.isFinite(to)) return { quiet: false, own };
+    return { quiet: from > to ? t >= from || t < to : t >= from && t < to, own };
+  } catch { return { quiet: false, own: new Set() }; } // нет конфига — тихих часов нет, доставка как раньше
+}
 
 // ---------- типы и контракт ----------
 const messageSchema = z.object({
@@ -102,7 +123,7 @@ export const rpcContract = defineRpcContract({
   },
   murmur_unbind: { input: z.object({ conversationId: z.string() }), output: z.object({ ok: z.boolean() }) },
   murmur_tell: { input: z.object({ conversationId: z.string(), text: z.string() }), output: z.object({ threadId: z.string(), delivery: z.string() }) },
-  murmur_deliver: { input: z.object({}).nullable(), output: z.object({ new: z.number(), delivered: z.number(), skipped: z.number(), failed: z.number() }) },
+  murmur_deliver: { input: z.object({}).nullable(), output: z.object({ new: z.number(), delivered: z.number(), skipped: z.number(), failed: z.number(), held: z.number() }) },
   murmur_route: {
     input: z.object({ conversationId: z.string(), sender: z.string().optional() }),
     output: z.object({ kind: z.string(), threadId: z.string().nullable(), lane: z.string(), note: z.string(), candidates: z.array(z.string()) }),
@@ -415,12 +436,13 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   // --- доставка ---
-  let inflight: Promise<{ new: number; delivered: number; skipped: number; failed: number }> | null = null;
+  let inflight: Promise<{ new: number; delivered: number; skipped: number; failed: number; held: number }> | null = null;
   async function deliver(via: "poll" | "hook" | "manual") {
     if (inflight) return inflight;
     inflight = (async () => {
-      const res = { new: 0, delivered: 0, skipped: 0, failed: 0 };
+      const res = { new: 0, delivered: 0, skipped: 0, failed: 0, held: 0 };
       const cfg = await loadLanes();
+      const qs = QUIET_HOLD ? await quietState() : { quiet: false, own: new Set<string>() };
       const maxRow = Number((await q<{ m: number }>("SELECT COALESCE(MAX(rowid),0) AS m FROM local_messages WHERE direction='inbound'"))[0]?.m ?? 0);
       let cursor = Number(getState("cursor") ?? NaN);
       if (!Number.isFinite(cursor)) {
@@ -431,9 +453,18 @@ export default async function plugin(bb: BbPluginApi) {
         for (const r of seed) ins.run(r.conv, Number(r.m));
       }
       setState(via === "hook" ? "lastHookAt" : "lastPollAt", new Date().toISOString());
-      const rows = await q<{ rowid: number; sender: string; conv: string; msg_id: string; text: string; created: string }>(
+      const fresh = await q<{ rowid: number; sender: string; conv: string; msg_id: string; text: string; created: string }>(
         `SELECT rowid, sender, conversation_id AS conv, msg_id, text, created_at AS created FROM local_messages WHERE direction='inbound' AND rowid > ${cursor} ORDER BY rowid LIMIT 200`);
-      res.new = rows.length;
+      // окно тихих часов закрылось — придержанное идёт первым, той же маршрутизацией
+      const heldIds = qs.quiet ? [] : (db.prepare("SELECT rowid_m FROM deliveries WHERE status='held' ORDER BY rowid_m LIMIT 200").all() as { rowid_m: number }[]).map((r) => Number(r.rowid_m));
+      const released = heldIds.length
+        ? await q<{ rowid: number; sender: string; conv: string; msg_id: string; text: string; created: string }>(
+            `SELECT rowid, sender, conversation_id AS conv, msg_id, text, created_at AS created FROM local_messages WHERE rowid IN (${heldIds.join(",")}) ORDER BY rowid`)
+        : [];
+      if (released.length) bb.log.info(`murmur: quiet hours over — releasing ${released.length} held`);
+      const heldSet = new Set(released.map((r) => r.rowid));
+      const rows = [...released, ...fresh.filter((r) => !heldSet.has(r.rowid))];
+      res.new = fresh.length;
       const recs = rows.length ? await readAffinity() : [];
       const grouped = new Map<string, { lane: string; kind: Route["kind"]; note: string; relay: boolean; rows: typeof rows }>();
       // Куда доставить одно входящее: привязка → сессия → лейн; архивный тред поднимается.
@@ -459,6 +490,11 @@ export default async function plugin(bb: BbPluginApi) {
           db.prepare("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?,?)").run(r.rowid, r.conv, r.sender, null, "-", via, new Date().toISOString(), "skipped", null);
           continue;
         }
+        if (qs.quiet && !qs.own.has(r.sender)) {
+          res.held++;
+          db.prepare("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?,?)").run(r.rowid, r.conv, r.sender, null, "quiet", via, new Date().toISOString(), "held", null);
+          continue;
+        }
         let t: Awaited<ReturnType<typeof target>>;
         try { t = await target(r.conv, r.sender); }
         catch (e) {
@@ -480,7 +516,7 @@ export default async function plugin(bb: BbPluginApi) {
           : [`[Murmur inbound · ${g.lane}] новых: ${g.rows.length}. Действуй по рубрике, по одному ответу на входящее.${g.note ? ` (${g.note})` : ""}`];
         for (const r of g.rows) {
           let text = (r.text ?? "").trim(); if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + " …[обрезано]";
-          parts.push(`\n— ${msk(r.created)} MSK · беседа \`${r.conv}\` · от \`${r.sender}\` · msg ${String(r.msg_id).slice(0, 8)} · rowid ${r.rowid}\n${text}`);
+          parts.push(`\n— ${msk(r.created)} MSK · беседа \`${r.conv}\` · от \`${r.sender}\` · msg ${String(r.msg_id).slice(0, 8)} · rowid ${r.rowid}${heldSet.has(r.rowid) ? " · пришло в тихие часы, отправитель получил автоответ" : ""}\n${text}`);
         }
         if (g.kind === "lane") {
           const skip = laneIds(cfg); skip.add(threadId);
@@ -508,7 +544,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         if (status !== "failed") setState("lastDeliveryAt", new Date().toISOString());
       }
-      if (rows.length) setState("cursor", String(rows[rows.length - 1].rowid));
+      if (fresh.length) setState("cursor", String(fresh[fresh.length - 1].rowid));
       if (rows.length) bb.realtime.publish(CHANGED, { via, ...res });
       return res;
     })().finally(() => { inflight = null; });
