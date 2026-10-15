@@ -10,7 +10,9 @@ description: Панель и маршрутизатор Murmur внутри BB �
 2. в беседу последним писал тред BB (≤72 ч, журнал `~/.bb/murmur-affinity.jsonl` пишет хук после
    `murmur_send`, Codex/Pi — `bb murmur claim`) — в этот тред; из архива он поднимается сам;
 3. иначе — дежурный лейн по зоне (`murmur-lanes.json`: AIM / ServerPilot / Общее, папка «Murmur»);
-   к пачке прикладываются «кандидаты-сессии» из папок, лейн пересылает им по рубрике E.
+   к пачке прикладываются «кандидаты-сессии» из папок и «сессия зоны» — живая Claude-сессия папки зоны
+   (AIM → «JARVIS · AIM», ServerPilot → «JARVIS · serverpilot», Общее → «JARVIS · мои»). Работу, данные,
+   доступы и решения лейн отдаёт сессии (рубрики E/F, `bb murmur session`); отказывает отправителю только Alex.
 Исходящее по-прежнему отправляет сам тред через `mcp__murmur__murmur_send` — с подписью и под гейтами.
 В треде BB watcher Murmur и поллинг inbox не нужны: ответ на твоё письмо придёт сюда новым ходом.
 Codex и Pi в Murmur не пишут: входящее приходит им с инструкцией, ответ — через `bb murmur relay`, лейн
@@ -29,6 +31,7 @@ bb murmur claim <conversation> [--thread <thr>]  # сессия берёт бе�
 bb murmur release <conversation>       # сессия отпускает беседу — письма снова в лейн
 bb murmur route <conversation> [--from <sender>]  # куда пойдёт входящее сейчас (сухой прогон)
 bb murmur relay <conversation> (--file <путь> | <текст…>)  # Codex/Pi: ответ в беседу через лейн (сверит и отправит от JARVIS)
+bb murmur session <conversation> [--thread <thr>] [--note <суть>] [--bind-only]  # передать беседу сессии зоны (или указанной): письмо, привязка 72 ч, право ответа только в неё
 bb murmur deliver                      # доставить новое прямо сейчас (обычно не нужно)
 bb murmur tell <conversation> <текст>  # передать тексту ответственному треду как указание
 ```
