@@ -335,6 +335,8 @@ export default async function plugin(bb: BbPluginApi) {
       return s.section?.compactLabel ?? "";
     } catch { return ""; }
   }
+  // Основа названия без дат и эмодзи: «🟢 AIM-work 16.10» и «AIM-work 15.10» → «aim work» (дневная ротация сессий).
+  const titleStem = (t: string) => t.toLowerCase().replace(/\d{1,2}\.\d{1,2}(\.\d{2,4})?/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   async function zoneSession(cfg: LanesCfg, lane: Lane): Promise<ZoneSession | null> {
     if (!lane.zone_label) return null;
     const skip = laneIds(cfg); for (const b of bindings()) if (b.mode === "dedicated") skip.add(b.threadId);
@@ -411,6 +413,47 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish(CHANGED, { zone: conv });
     return { threadId: target, spawned, delivery, zone };
   }
+  // Архивный тред, у которого есть ПРЕЕМНИК, роутер не поднимает: беседа переезжает к преемнику, а в передаче —
+  // ссылка на архивный контекст. Преемник = живой тред той же папки с той же основой названия
+  // («AIM-work 15.10» → «🟢 AIM-work 16.10»), не лейн, не dedicated, не автоматизация; свежесть не важна.
+  // Слово Alex 16.10 18:32 (через «AIM-work 15.10»): лабораторные входящие идут в «AIM-work 16.10», «после архивации
+  // 15.10 роутер не должен поднимать его из архива». Преемника нет — подъём, как раньше («если надо поднимает», 14.10):
+  // самая свежая сессия зоны без общего названия — чужая работа, туда письмо не кидаем.
+  async function archivedSuccessor(cfg: LanesCfg, threadId: string, title: string): Promise<ZoneSession | null> {
+    const stem = titleStem(title);
+    if (stem.length < 4) return null;
+    const folder = await threadFolder(threadId);
+    if (!folder) return null;
+    const skip = laneIds(cfg); for (const b of bindings()) if (b.mode === "dedicated") skip.add(b.threadId); skip.add(threadId);
+    let list: { id: string; title?: string | null; archivedAt?: unknown; deletedAt?: unknown; updatedAt?: number }[] = [];
+    try { list = JSON.parse(await bbCli(["thread", "list", "--project", cfg.project, "--json"], 30000)); } catch { return null; }
+    const same = list.filter((t) => !t.archivedAt && !t.deletedAt && !skip.has(t.id) && titleStem(t.title ?? "") === stem)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, 5);
+    for (const t of same) {
+      if ((await threadFolder(t.id)) !== folder) continue;
+      const row = (await bb.sdk.threads.get({ threadId: t.id }).catch(() => null)) as { thread?: { originPluginId?: string | null } } | null;
+      if ((row?.thread as { originPluginId?: string | null } | undefined)?.originPluginId === "automations") continue;
+      return { id: t.id, title: t.title ?? "", updatedAt: t.updatedAt ?? 0 };
+    }
+    return null;
+  }
+  // mode: режим исходной привязки (existing остаётся existing); беседа по журналу affinity получает zone на 72 ч.
+  async function liveTarget(cfg: LanesCfg, conv: string, threadId: string, mode = "zone"): Promise<{ threadId: string; state: "live" | "raised" | "moved" | "gone"; from?: { id: string; title: string } }> {
+    const row = await threadRow(threadId);
+    if (!row || row.deletedAt) return { threadId, state: "gone" };
+    if (!row.archivedAt) return { threadId, state: "live" };
+    const title = row.title ?? "";
+    const succ = await archivedSuccessor(cfg, threadId, title);
+    if (succ) {
+      db.prepare("INSERT INTO bindings(conversation_id,thread_id,mode,title,created_at,note) VALUES(?,?,?,?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET thread_id=excluded.thread_id, mode=excluded.mode, title=excluded.title, created_at=excluded.created_at, note=excluded.note")
+        .run(bindingOf(conv)?.conversationId ?? conv, succ.id, mode, succ.title.slice(0, 80), new Date().toISOString(), `преемник архивного ${threadId} «${title.slice(0, 60)}»`);
+      await appendAffinity({ at: new Date().toISOString(), thread: succ.id, conv, src: `moved-from:${threadId}` });
+      await exportRouter(cfg);
+      bb.log.info(`murmur: ${conv}: archived ${threadId} → successor ${succ.id}`);
+      return { threadId: succ.id, state: "moved", from: { id: threadId, title } };
+    }
+    return { threadId, state: (await raiseThread(threadId)) === "gone" ? "gone" : "raised" };
+  }
   async function resolveRoute(cfg: LanesCfg, conv: string, sender: string, recs?: AffinityRec[]): Promise<Route> {
     let b = bindingOf(conv);
     // привязка к сессии зоны временная: истекает через ZONE_BIND_HOURS от последней активности сессии в беседе
@@ -470,15 +513,18 @@ export default async function plugin(bb: BbPluginApi) {
       // Куда доставить одно входящее: привязка → сессия → лейн; архивный тред поднимается.
       const target = async (conv: string, sender: string): Promise<{ threadId: string; laneId: string; kind: Route["kind"]; note: string; relay?: boolean }> => {
         const route = await resolveRoute(cfg, conv, sender, recs);
+        const movedNote = (lt: { from?: { id: string; title: string } }) => `беседу вёл тред ${lt.from?.id} «${(lt.from?.title ?? "").slice(0, 60)}», он в архиве — беседа перенесена к его преемнику, в этот тред (та же папка и название); контекст: \`bb thread log ${lt.from?.id}\`, поднять при нужде — \`bb thread unarchive ${lt.from?.id}\``;
         if (route.kind === "bind" && route.threadId && route.binding) {
-          const st = await raiseThread(route.threadId);
-          if (st !== "gone") return { threadId: route.threadId, laneId: route.laneId, kind: "bind", note: st === "raised" ? "тред привязки поднят из архива" : "" };
+          const lt = await liveTarget(cfg, conv, route.threadId, route.binding.mode);
+          if (lt.state === "moved") return { threadId: lt.threadId, laneId: `session:${lt.threadId}`, kind: "session", relay: !canSendMurmur(await threadRow(lt.threadId)), note: movedNote(lt) };
+          if (lt.state !== "gone") return { threadId: route.threadId, laneId: route.laneId, kind: "bind", note: lt.state === "raised" ? "тред привязки поднят из архива" : "" };
           db.prepare("DELETE FROM bindings WHERE conversation_id=?").run(route.binding.conversationId); await exportRouter(cfg);
         }
         if (route.kind === "session" && route.threadId && route.rec) {
+          const lt = await liveTarget(cfg, conv, route.threadId);
+          if (lt.state === "moved") return { threadId: lt.threadId, laneId: `session:${lt.threadId}`, kind: "session", relay: !canSendMurmur(await threadRow(lt.threadId)), note: movedNote(lt) };
           const relay = !canSendMurmur(await threadRow(route.threadId));
-          const st = await raiseThread(route.threadId);
-          if (st !== "gone") return { threadId: route.threadId, laneId: route.laneId, kind: "session", relay, note: `этот тред ${route.rec.src === "relay" ? "отвечал в беседу через лейн" : route.rec.src?.startsWith("claim") ? "закреплён за беседой" : "писал в беседу"} ${msk(route.rec.at)} MSK${st === "raised" ? ", поднят из архива" : ""}` };
+          if (lt.state !== "gone") return { threadId: route.threadId, laneId: route.laneId, kind: "session", relay, note: `этот тред ${route.rec.src === "relay" ? "отвечал в беседу через лейн" : route.rec.src?.startsWith("claim") ? "закреплён за беседой" : "писал в беседу"} ${msk(route.rec.at)} MSK${lt.state === "raised" ? ", поднят из архива" : ""}` };
         }
         const l = route.lane ?? pickLane(cfg, conv, sender);
         return { threadId: await ensureLaneThread(cfg, l), laneId: l.id, kind: "lane", note: "" };
@@ -642,7 +688,8 @@ export default async function plugin(bb: BbPluginApi) {
     const cfg = await loadLanes();
     const peers = convPeers(conversationId, []);
     const route = await resolveRoute(cfg, conversationId, peers[0] ?? "");
-    let threadId = route.kind !== "lane" && route.threadId && (await raiseThread(route.threadId)) !== "gone" ? route.threadId : null;
+    let threadId: string | null = null;
+    if (route.kind !== "lane" && route.threadId) { const lt = await liveTarget(cfg, conversationId, route.threadId, route.binding?.mode); if (lt.state !== "gone") threadId = lt.threadId; }
     if (!threadId) threadId = await ensureLaneThread(cfg, route.lane ?? pickLane(cfg, conversationId, peers[0] ?? ""));
     const input = [{ type: "text" as const, mentions: [], text: `[Murmur · указание Alex из панели] Беседа \`${conversationId}\`${peers.length ? ` (получатель ${peers.join(", ")})` : ""}. Выполни буквально:\n\n${text}` }];
     let delivery = "sent";
@@ -686,7 +733,12 @@ export default async function plugin(bb: BbPluginApi) {
     const s = sender || (dmPeer(conversationId) ?? "");
     const route = await resolveRoute(cfg, conversationId, s);
     const row = route.threadId ? await threadRow(route.threadId) : null;
-    const state = !route.threadId ? "треда ещё нет — лейн заспавнит" : !row || row.deletedAt ? "удалён" : row.archivedAt ? "в архиве — поднимется" : "активен";
+    let archived = "в архиве — поднимется";
+    if (route.threadId && row?.archivedAt && route.kind !== "lane") {
+      const succ = await archivedSuccessor(cfg, route.threadId, row.title ?? "");
+      if (succ) archived = `в архиве — не поднимется, беседа перейдёт к преемнику ${succ.id} «${succ.title.slice(0, 60)}»`;
+    }
+    const state = !route.threadId ? "треда ещё нет — лейн заспавнит" : !row || row.deletedAt ? "удалён" : row.archivedAt ? archived : "активен";
     const note = route.kind === "bind" ? `привязка ${route.binding?.conversationId} (${route.binding?.mode}) · ${state}`
       : route.kind === "session" ? `сессия писала ${route.rec ? msk(route.rec.at) : "?"} MSK (${route.rec?.src ?? "hook"}) · «${row?.title ?? "?"}» · ${state}`
       : `лейн по зоне · ${state}`;
