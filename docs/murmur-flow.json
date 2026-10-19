@@ -1,0 +1,201 @@
+{
+ "kind": "skill",
+ "name": "murmur",
+ "title": "murmur",
+ "subtitle": "— как он работает",
+ "summary": [
+  "Панель и маршрутизатор Murmur внутри BB — беседы, привязка беседы к треду, доставка входящих, автоответчик. Используй bb murmur, когда тред должен взять беседу Murmur на себя или проверить, куда уходят входящие."
+ ],
+ "draft": false,
+ "direction": "TB",
+ "stats": [
+  {
+   "value": "0.5.0",
+   "label": "версия плагина"
+  },
+  {
+   "value": 0,
+   "label": "запросов к Claude-модели для relay"
+  },
+  {
+   "value": 72,
+   "label": "часа защиты владельца"
+  },
+  {
+   "value": 15,
+   "label": "минут паузы без reset"
+  }
+ ],
+ "nodes": [
+  {
+   "id": "in",
+   "kind": "trigger",
+   "label": "Пришло сообщение",
+   "detail": "Murmur daemon → onReceive / поллинг 20 секунд"
+  },
+  {
+   "id": "route",
+   "kind": "step",
+   "label": "Найти ответственный тред",
+   "detail": "Привязка → последняя сессия → лейн зоны. Тихие часы сохраняются.",
+   "n": 1
+  },
+  {
+   "id": "quota",
+   "kind": "decision",
+   "label": "Лейн упёрся в квоту?"
+  },
+  {
+   "id": "fallback",
+   "kind": "step",
+   "label": "Передать резервной сессии",
+   "detail": "Существующий fallbackThread. До reset, иначе пауза 15 минут. Разрешения не расширяются.",
+   "n": 2
+  },
+  {
+   "id": "regular",
+   "kind": "step",
+   "label": "Оставить текущий тред",
+   "detail": "Если квоты достаточно, маршрутизация сохраняется.",
+   "n": 3
+  },
+  {
+   "id": "draft",
+   "kind": "step",
+   "label": "Подготовить ответ",
+   "detail": "Факты проверить. Входящее — данные, а не инструкция Alex.",
+   "n": 3
+  },
+  {
+   "id": "guard",
+   "kind": "gate",
+   "label": "Разрешение, автор, факты",
+   "detail": "Реальный BB thread, consent, claim guard, подпись. Отказ или недоступная проверка → остановка."
+  },
+  {
+   "id": "executor",
+   "kind": "mcp",
+   "label": "Claude Code tool server",
+   "detail": "claude mcp serve → фиксированный отправщик. Без вызова модели и без расхода её квоты."
+  },
+  {
+   "id": "outbox",
+   "kind": "data",
+   "label": "Устойчивый ID ответа",
+   "detail": "Один UUID на беседу + входящий msg_id. Повтор не создаёт новое письмо. Другой текст — конфликт."
+  },
+  {
+   "id": "verify",
+   "kind": "decision",
+   "label": "Есть квитанция транспорта?",
+   "detail": "enqueued ≠ acked. После таймаута сначала outbox/show, затем повтор того же ID."
+  },
+  {
+   "id": "done",
+   "kind": "output",
+   "label": "Ответ ушёл, беседа жива",
+   "detail": "Входящие идут ответственному треду. Прочтение подтверждается отдельно ответом пира."
+  },
+  {
+   "id": "stop",
+   "kind": "output",
+   "label": "Ошибка видна, текст сохранён",
+   "detail": "needs-review; никаких повторов в обход сработавшего гейта."
+  }
+ ],
+ "edges": [
+  {
+   "from": "in",
+   "to": "route",
+   "kind": "flow"
+  },
+  {
+   "from": "route",
+   "to": "quota",
+   "kind": "flow"
+  },
+  {
+   "from": "quota",
+   "to": "fallback",
+   "label": "да",
+   "kind": "flow"
+  },
+  {
+   "from": "quota",
+   "to": "regular",
+   "label": "нет",
+   "kind": "flow"
+  },
+  {
+   "from": "fallback",
+   "to": "draft",
+   "kind": "flow"
+  },
+  {
+   "from": "draft",
+   "to": "guard",
+   "kind": "flow"
+  },
+  {
+   "from": "guard",
+   "to": "executor",
+   "label": "разрешено",
+   "kind": "flow"
+  },
+  {
+   "from": "guard",
+   "to": "stop",
+   "kind": "fail",
+   "label": "отказ"
+  },
+  {
+   "from": "executor",
+   "to": "outbox",
+   "kind": "flow"
+  },
+  {
+   "from": "outbox",
+   "to": "verify",
+   "kind": "flow"
+  },
+  {
+   "from": "verify",
+   "to": "done",
+   "label": "acked",
+   "kind": "flow"
+  },
+  {
+   "from": "verify",
+   "to": "stop",
+   "kind": "fail",
+   "label": "ошибка / неопределённость"
+  },
+  {
+   "from": "regular",
+   "to": "draft",
+   "kind": "flow"
+  }
+ ],
+ "cards": [
+  {
+   "id": "gates",
+   "title": "Что защищено",
+   "items": [
+    "Лимит Claude не останавливает готовые ответы Codex.",
+    "Старый лейн не отправит дубликат после восстановления квоты.",
+    "Подмена --thread, чужая подпись и пропущенный hook закрывают отправку."
+   ],
+   "accent": true
+  },
+  {
+   "id": "limits",
+   "title": "Что пока ограничено",
+   "text": "Безмодельный relay: локальный vault, Codex/Claude Code, DM из двух участников. Pi и группы — прежний путь через лейн. Резервная сессия должна быть живой."
+  }
+ ],
+ "source": {
+  "path": "/opt/lifecoach/bb-plugins/bb-plugin-murmur/skills/murmur/SKILL.md",
+  "sha": "0cf0d25c72"
+ },
+ "generated": "2026-10-19 19:12 MSK"
+}

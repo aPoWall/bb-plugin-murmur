@@ -1,0 +1,23 @@
+--- a/outbound-signature-guard.sh
++++ b/outbound-signature-guard.sh
+@@ -27,6 +27,20 @@
+ case "${CLAUDE_CONFIG_DIR:-}" in
+     *claude-kimi*) SIG_CORE="Agent-Kimi by RenderVeil" ;;
+ esac
++# Model-free BB relay executes in Claude Code, but the author remains the
++# composing agent. Resolve its provider from BB; never trust a supplied label.
++if [ -n "${MURMUR_COMPOSER_THREAD:-}" ]; then
++    if [ "$MURMUR_COMPOSER_THREAD" != "${BB_THREAD_ID:-}" ]; then
++        printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Murmur composer identity mismatch"}}'
++        exit 0
++    fi
++    PROVIDER=$(timeout 10 "${BB_CLI:-bb}" thread show "$BB_THREAD_ID" --json 2>/dev/null | jq -er '.thread.providerId' 2>/dev/null)
++    case "$PROVIDER" in
++        codex) SIG_CORE="Agent-Codex by RenderVeil" ;;
++        claude-code) SIG_CORE="JARVIS by RenderVeil" ;;
++        *) printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Cannot verify Murmur composing provider"}}'; exit 0 ;;
++    esac
++fi
+ SIG_FULL="▓▒░ ┃▌█ ${SIG_CORE} █▐┃ ░▒▓"
+ 
+ LOG="/home/claudeworker/.claude/logs/outbound-signature-guard.log"

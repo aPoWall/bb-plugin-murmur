@@ -1,0 +1,27 @@
+--- a/murmur-reply-consent-guard.sh
++++ b/murmur-reply-consent-guard.sh
+@@ -61,6 +61,24 @@
+ # по списку бесед ниже: инцидент 31.07 (четыре сессии растащили чужие переписки) не повторяем.
+ # BB_THREAD_ID в окружении треда BB проверен 12.10 (thr_yv3ca836ak).
+ ROUTER_ON=$(jq -r '.router.enabled // false' "$CONSENT" 2>/dev/null)
++# A quota-failed lane may resume an old relay tomorrow. The durable outbox
++# reserves this conversation for its actual author before any tool execution.
++# This applies to native Claude sends too, preventing the old lane duplicating it.
++OWNER_FILE="$HOME/.bb/murmur-router-threads.json"
++if [ -n "$CONV" ] && [ -s "$OWNER_FILE" ]; then
++  OWNER=$(python3 - "$OWNER_FILE" "$CONV" <<'PY'
++import json, sys, time
++def key(s): return 'dm:' + ':'.join(sorted(s[3:].split(':'))) if s.startswith('dm:') else s
++d=json.load(open(sys.argv[1]))
++for r in d.get('send_owners', []):
++    if key(r['conversation']) == key(sys.argv[2]) and r['expires_at'] > time.time()*1000:
++        print(r['thread_id']); break
++PY
++  ) || deny "Cannot read Murmur send ownership; refusing an ambiguous send"
++  if [ -n "$OWNER" ] && [ "$OWNER" != "${BB_THREAD_ID:-}" ]; then
++    deny "Murmur: ответ принадлежит треду $OWNER. Этот лейн передал работу при сбое; старый ответ отправлять нельзя."
++  fi
++fi
+ if [ "$ROUTER_ON" = "true" ] && [ -n "${BB_THREAD_ID:-}" ]; then
+   LANES=$(jq -r '.router.lanes_file // "/opt/lifecoach/scripts/bb-automations/murmur-lanes.json"' "$CONSENT" 2>/dev/null)
+   # Вид треда в экспорте плагина murmur (с 14–15.10): lane и dedicated — любая беседа (как раньше);
