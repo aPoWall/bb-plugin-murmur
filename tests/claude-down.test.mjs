@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm, chmod } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, chmod, readFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -54,12 +54,23 @@ echo "[{\\"provider\\":\\"claude\\",\\"enabled\\":true,\\"status\\":\\"$s\\",\\"
     assert.equal(row(fresh).thread_id, "thr_backup");
     assert.equal(row(fresh).lane, "failover:fixture");
     assert.match(JSON.stringify(sends().at(-1)), /Claude недоступен по пулу; письмо шло в thr_claude/);
+    assert.match(JSON.stringify(sends().at(-1)), /Murmur inbound → резерв/);
+    assert.doesNotMatch(JSON.stringify(sends().at(-1)), /Перед первым ответом резервного треда — claim/);
+    // резерв в экспорте роутера — вид lane: router-consent и рубрика лейна
+    const exp = JSON.parse(await readFile(`${dir}/.bb/murmur-router-threads.json`, "utf8"));
+    assert.ok(exp.lanes.some((l) => l.id === "lane:reserve" && l.thread_id === "thr_backup" && l.kind === "lane"));
     // Claude снова жив — новое письмо идёт обычным маршрутом
     await pool("ready");
     const after = inbound("aim-fixture-2", "m-after");
     await harness.behavior.runCli(["deliver"]);
     assert.equal(row(after).thread_id, "thr_claude");
     assert.equal(row(after).lane, "fixture");
+    // ответ резерва не закрепляет беседу: после оживления Claude она идёт лейну, а не резерву
+    await mkdir(`${dir}/.bb`, { recursive: true });
+    await writeFile(`${dir}/.bb/murmur-affinity.jsonl`, JSON.stringify({ at: new Date().toISOString(), thread: "thr_backup", conv: "aim-fixture-3", src: "relay" }) + "\n");
+    const sticky = inbound("aim-fixture-3", "m-sticky");
+    await harness.behavior.runCli(["deliver"]);
+    assert.equal(row(sticky).thread_id, "thr_claude");
   } finally {
     await harness.lifecycle.dispose();
     source.close();

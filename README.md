@@ -73,6 +73,14 @@ bb murmur status | list | show <conv> [-n N] | bind <conv> (--self|--new|--threa
 привязки или сессии — сразу уходит в `fallbackThread` с пометкой исходного треда (`lane=failover:<маршрут>`).
 Тот же проход передаёт резерву письма за 6 ч, которые уже лежат в Claude-тредах без исходящего в беседе
 (`status=failover`). Пул не ответил — маршрут не меняется. Проверка: `node --test tests/claude-down.test.mjs`.
+
+**0.5.2 — отдельный тред-резерв.** `fallbackThread` — Codex-тред «Murmur · Резерв (Codex)» с рубрикой лейна
+(промпт `scripts/bb-automations/prompts/murmur-lane-reserve.md`), а не тред чужой переписки. Резерв попадает в экспорт
+роутера как `lane:reserve` вида `lane`: router-consent даёт ему отвечать по рубрике A через `relay` во всех беседах,
+кроме занятых чужим владельцем. Ответ резерва не закрепляет беседу (affinity его не учитывает), а владение беседой
+от поздних дублей у резерва живёт `MURMUR_RESERVE_OWN_HOURS` (6 ч) вместо 72 ч — иначе ожившие лейны не могли бы
+отвечать. Гейта действий для Codex-треда нет (общий app-server без `BB_THREAD_ID`), границу действий держит промпт,
+отправку — гейты relay. Восстановить: `bb plugin config murmur set fallbackThread <thr_id>`.
 Если время reset отсутствует, пауза 15 минут. Ошибки инструментов/аппрувов не запускают failover.
 Настройки, журнал и пауза переживают reload. Пока поддержан model-free relay только для локального vault,
 Codex/Claude Code и DM из двух участников. Pi и групповые каналы используют явный `--via-lane`.
