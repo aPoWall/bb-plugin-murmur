@@ -23,3 +23,16 @@ export function pauseDeadline(resets: (number | null)[], now = Date.now()): numb
   const future = resets.filter((n): n is number => n !== null && Number.isFinite(n) && n > now && n < now + 7 * 86400000);
   return future.length ? Math.max(...future) + 15000 : now + 15 * 60000;
 }
+
+// Account Pooler: Claude жив, если есть включённый claude-аккаунт в status=ready, без удержания
+// и ниже порога пула по окнам 5 ч и 7 д. Claude-аккаунтов нет или данных нет — null (не решаем).
+export type PoolAccount = {
+  provider?: string; enabled?: boolean; status?: string; heldUntil?: number | null;
+  fiveHourUtilization?: number | null; sevenDayUtilization?: number | null;
+};
+export function claudeUsable(accounts: PoolAccount[] | null | undefined, now = Date.now(), threshold = 0.98): boolean | null {
+  const claude = (accounts ?? []).filter((a) => a.provider === "claude");
+  if (!claude.length) return null;
+  return claude.some((a) => a.enabled === true && a.status === "ready" && !((a.heldUntil ?? 0) > now)
+    && (a.fiveHourUtilization ?? 0) < threshold && (a.sevenDayUtilization ?? 0) < threshold);
+}
