@@ -13,11 +13,16 @@ import re
 import sqlite3
 import subprocess
 import uuid
+import importlib.util
 
 VAULT = Path("/opt/lifecoach/vault")
 MURMUR = Path("/opt/lifecoach/murmur")
 TOOL = "mcp__murmur__murmur_send"
 SIGNATURES = {"codex": "Agent-Codex", "claude-code": "JARVIS"}
+# Канон подписи v2 (R-OPS-015): классификатор режима и формат строки живут в одном месте.
+_SIG_SPEC = importlib.util.spec_from_file_location("agent_signature", "/opt/lifecoach/scripts/agent_signature.py")
+agent_signature = importlib.util.module_from_spec(_SIG_SPEC)
+_SIG_SPEC.loader.exec_module(agent_signature)
 
 
 def conv_key(value):
@@ -28,17 +33,18 @@ def message_id(conv, reply_to):
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"bb-murmur-reply:{conv_key(conv)}:{reply_to}"))
 
 
-def signed_text(text, provider):
+def signed_text(text, provider, mode=None):
+    """Murmur — plaintext: подпись v2 с fallback-эмодзи режима (явный mode или классификатор)."""
     name = SIGNATURES[provider]
-    signature = f"▓▒░ ┃▌█ {name} by RenderVeil █▐┃ ░▒▓"
     text = text.strip()
-    if text.endswith(signature):
-        text = text[:-len(signature)].rstrip()
+    last = text.splitlines()[-1].strip() if text else ""
+    if agent_signature.PLAIN_RE.match(last) and agent_signature.PLAIN_RE.match(last).group(2) == name:
+        text = text[:text.rfind(last)].rstrip()
     if not text or len(text) > 24000:
         raise ValueError("Empty or oversized draft (max 24000 characters)")
-    if re.search(r"(?:JARVIS|Agent-Codex|Agent-Kimi) by RenderVeil", text):
+    if agent_signature.OLD_RE.search(text) or any(agent_signature.CORE_RE.match(l.strip()) for l in text.splitlines()):
         raise ValueError("Draft contains another or misplaced agent signature")
-    return text + "\n\n" + signature
+    return agent_signature.sign(text, name, mode or "auto")
 
 
 def hook_commands(phase, paths):
@@ -116,7 +122,7 @@ def run(request):
     msg_id = message_id(conv, reply_to)
     if request["msgId"] != msg_id:
         raise RuntimeError("Invalid idempotency key")
-    text = signed_text(request["text"], thread["providerId"])
+    text = signed_text(request["text"], thread["providerId"], request.get("signature_mode"))
     db = sqlite3.connect(f"file:{MURMUR}/.data/murmur.db?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     lock_dir = Path.home() / ".bb/murmur-send-locks"

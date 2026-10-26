@@ -19,10 +19,15 @@ class Guards(unittest.TestCase):
 
     def test_actual_author(self):
         text = sender.signed_text("Ответ", "codex")
-        self.assertTrue(text.endswith("▓▒░ ┃▌█ Agent-Codex by RenderVeil █▐┃ ░▒▓"))
+        self.assertTrue(text.endswith("\n\n🟩 Agent-Codex · AlexVasiliev"))
         self.assertEqual(text, sender.signed_text(text, "codex"))
-        with self.assertRaises(ValueError):
-            sender.signed_text("Ответ\n▓▒░ ┃▌█ JARVIS by RenderVeil █▐┃ ░▒▓", "codex")
+        self.assertTrue(sender.signed_text("Деплой на VM120 прошёл", "claude-code").endswith("⬛ JARVIS · AlexVasiliev"))
+        self.assertTrue(sender.signed_text("Нужно ваше решение до 18:00", "codex").endswith("🟨 Agent-Codex · AlexVasiliev"))
+        self.assertTrue(sender.signed_text("Ответ", "codex", "important").endswith("🟨 Agent-Codex · AlexVasiliev"))
+        for foreign in ("Ответ\n▓▒░ ┃▌█ JARVIS by RenderVeil █▐┃ ░▒▓", "Ответ\n\n🟩 JARVIS · AlexVasiliev",
+                        "🟩 Agent-Codex · AlexVasiliev\nОтвет"):
+            with self.assertRaises(ValueError):
+                sender.signed_text(foreign, "codex")
         with self.assertRaises(ValueError):
             sender.signed_text("x"*24001, "codex")
 
