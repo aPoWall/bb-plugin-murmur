@@ -19,6 +19,8 @@ VAULT = Path("/opt/lifecoach/vault")
 MURMUR = Path("/opt/lifecoach/murmur")
 TOOL = "mcp__murmur__murmur_send"
 SIGNATURES = {"codex": "Agent-Codex", "claude-code": "JARVIS"}
+# Отбойники автоответчика (ночной и отпускной) — не ответ по существу. Тот же список — AUTOREPLY_MARKERS в server.ts.
+AUTOREPLY_MARKERS = ("вернётся утром", "с вами в Murmur работает JARVIS")
 # Канон подписи v2 (R-OPS-015): классификатор режима и формат строки живут в одном месте.
 _SIG_SPEC = importlib.util.spec_from_file_location("agent_signature", "/opt/lifecoach/scripts/agent_signature.py")
 agent_signature = importlib.util.module_from_spec(_SIG_SPEC)
@@ -139,7 +141,7 @@ def run(request):
             record = db.execute("SELECT status,attempts,last_error FROM outbox WHERE msg_id=?", (msg_id,)).fetchone()
             return {"msgId": msg_id, "status": "already-enqueued", "transport": dict(record) if record else None}
         later = db.execute("SELECT text FROM local_messages WHERE conversation_id=? AND direction='outbound' AND rowid>?", (inbound["conversation_id"], inbound["rowid"])).fetchall()
-        if any("вернётся утром" not in row["text"] for row in later):
+        if any(not any(m in row["text"] for m in AUTOREPLY_MARKERS) for row in later):
             raise RuntimeError("Another reply followed this inbound; inspect before sending")
         payload = {"session_id": tid, "cwd": str(VAULT), "hook_event_name": "PreToolUse",
                    "tool_name": TOOL, "tool_input": {"to": to, "conversationId": conv, "text": text}}
