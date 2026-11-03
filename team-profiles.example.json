@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "profiles": [
+    {
+      "id": "operator",
+      "label": "Operator workspace",
+      "owner": "Human operator",
+      "hostId": "host_source",
+      "agentId": "agent-owner",
+      "dataDir": "/home/operator/.murmur/agent-owner",
+      "routes": [
+        {
+          "id": "peer",
+          "peerId": "agent-peer",
+          "conversationId": "dm:agent-owner:agent-peer",
+          "projectId": "proj_existing",
+          "threadId": "thr_existing",
+          "targetHostId": "host_worker",
+          "since": "2026-11-03T00:00:00Z",
+          "enabled": false,
+          "previouslyQueuedMsgIds": []
+        }
+      ]
+    }
+  ]
+}

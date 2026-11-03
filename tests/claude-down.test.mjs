@@ -4,12 +4,14 @@ import { mkdtemp, writeFile, rm, chmod, readFile, mkdir } from "node:fs/promises
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { installSqliteFixture } from "./sqlite-fixture.mjs";
 
 // 20.10: Claude лёг по пулу (недельный лимит 19.10, invalid_grant 20.10), а письма шли в Claude-треды
 // и висели часами. Проверяем: застрявшее в Claude-треде уходит резерву, новое — сразу резерву,
 // при живом Claude и при неизвестном состоянии пула маршрут не меняется.
 test("Claude down by pool: stuck and new inbound go to the Codex fallback; up or unknown keeps the route", async () => {
   const dir = await mkdtemp(`${tmpdir()}/murmur-claude-down-`);
+  await installSqliteFixture(dir);
   Object.assign(process.env, {
     HOME: dir, MURMUR_LANES_FILE: `${dir}/lanes.json`, MURMUR_DB: `${dir}/messages.db`, MURMUR_QUIET_HOLD: "0",
     MURMUR_CLAUDE_CACHE_MS: "0", BB_CLI: `${dir}/bb`, FAKE_POOL_STATE: `${dir}/pool-state`,

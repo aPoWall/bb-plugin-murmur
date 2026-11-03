@@ -4,6 +4,21 @@
 беседы, пиры, входящие, привязка беседы к треду, автоответчик и доставка входящих в треды BB
 настоящим ходом — мгновенно по `onReceive`-хуку демона или поллингом.
 
+## Командный режим: несколько host и явная автоочередь
+
+Настройка `mode=team` включает отдельный профильный runtime и панель:
+источник Murmur остаётся на своей enrolled машине, входящие идут в очередь
+существующего треда нужного проекта. Identity, owner, peer/conversation,
+source/target host и граница истории задаются явно. Новые маршруты выключены
+по умолчанию. Дедуп использует ID конверта, полный текст сохраняется;
+usage проверяется при фактическом dispatch. Отправки peer, JARVIS relay,
+автосоздания сессий и смены provider в этом режиме нет.
+
+Профили без секретов: [team-profiles.example.json](team-profiles.example.json).
+Настройка, ограничения и перенос с существующего forwarder:
+[docs/team-mode.md](docs/team-mode.md). Старый `legacy` остаётся режимом
+по умолчанию, с прежними лейнами, quiet responder и таблицами.
+
 ## Что делает
 
 - **Беседы** — список из `local_messages` murmur.db (только чтение): непрочитанное, последняя
@@ -90,6 +105,7 @@ Codex/Claude Code и DM из двух участников. Pi и группов
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 node --experimental-strip-types --test tests/reliability.test.ts
+node --experimental-strip-types --test tests/team.test.ts
 bb plugin build .
-node --test tests/failover.test.mjs
+node --test tests/failover.test.mjs tests/claude-down.test.mjs
 ```

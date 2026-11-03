@@ -28,6 +28,8 @@ import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { replyId, rateLimited, pauseDeadline, claudeUsable, type PoolAccount } from "./lib/reliability";
+import { modeContract, teamConfigSchema } from "./lib/team-contract";
+import { registerTeam } from "./lib/team";
 
 const run = promisify(execFile);
 const HOME = process.env.HOME ?? "/home/claudeworker";
@@ -229,6 +231,17 @@ function pickLane(cfg: LanesCfg, conv: string, sender: string): Lane {
 function fill(t: string, vars: Record<string, string>): string { return Object.entries(vars).reduce((s, [k, v]) => s.split(`<<${k}>>`).join(v), t); }
 
 export default async function plugin(bb: BbPluginApi) {
+  const runtime = bb.settings.define({
+    mode: { type: "select", label: "Runtime mode (reload after changing)", options: ["legacy", "team"], default: "legacy" },
+    teamProfiles: { type: "string", label: "Team profiles (JSON; reload after changing)",
+      experimental_multiline: true, default: '{"schemaVersion":1,"profiles":[]}',
+      experimental_schema: z.string().refine((text) => {
+        try { return teamConfigSchema.safeParse(JSON.parse(text)).success; } catch { return false; }
+      }, "Invalid team profiles: use the documented schema, unique sources and explicit routes") },
+  });
+  const selected = await runtime.get();
+  bb.rpc.register(modeContract, { murmur_mode: async () => ({ mode: selected.mode as "legacy" | "team" }) });
+  if (selected.mode === "team") return registerTeam(bb, selected.teamProfiles);
   bb.log.info("murmur plugin loaded");
   const reliability = bb.settings.define({
     fallbackThread: { type: "string", label: "Existing thread for quota failover", default: "" },
