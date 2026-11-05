@@ -5,6 +5,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract, Snapshot, Conversation, Message } from "./server";
 import { Button } from "@/components/ui/button";
+import type { modeContract } from "./lib/team-contract";
+import { TeamMurmurPage } from "./team-app";
 
 const fmt = (iso: string | null | undefined) => {
   if (!iso) return "—";
@@ -192,6 +194,17 @@ function MurmurPage() {
   );
 }
 
+function MurmurRoot() {
+  const rpc = useRpc<typeof modeContract>();
+  const [mode, setMode] = useState<"legacy" | "team" | null>(null);
+  const [error, setError] = useState(false);
+  useEffect(() => { let cancelled = false;
+    rpc.call("murmur_mode", null).then((r) => { if (!cancelled) setMode(r.mode); }, () => { if (!cancelled) setError(true); });
+    return () => { cancelled = true; };
+  }, [rpc]);
+  if (error) return <p role="alert" className="p-4">Не удалось определить режим Murmur. Обновите панель после перезагрузки плагина.</p>;
+  return mode === "team" ? <TeamMurmurPage /> : mode === "legacy" ? <MurmurPage /> : <p className="p-4">Загрузка Murmur…</p>;
+}
 export default definePluginApp((app) => {
-  app.slots.navPanel({ id: "murmur", title: "Murmur", icon: "Radio", path: "murmur", component: MurmurPage });
+  app.slots.navPanel({ id: "murmur", title: "Murmur", icon: "Radio", path: "murmur", component: MurmurRoot });
 });

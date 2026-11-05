@@ -4,9 +4,11 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { createFakePluginHost, makeThreadResponse, makeTurnFailedEvent } from "@get-bb/plugin-sdk/testing";
+import { installSqliteFixture } from "./sqlite-fixture.mjs";
 
 test("rate limit reroutes pending inbound once; approval errors never trigger fallback", async () => {
   const dir = await mkdtemp(`${tmpdir()}/murmur-failover-`);
+  await installSqliteFixture(dir);
   process.env.HOME = dir;
   process.env.MURMUR_LANES_FILE = `${dir}/lanes.json`;
   process.env.MURMUR_DB = `${dir}/messages.db`;
