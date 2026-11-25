@@ -56,6 +56,7 @@ const TZ = "Europe/Moscow";
 const CHANGED = "murmur-changed";
 const AFFINITY_FILE = ENV.MURMUR_AFFINITY_FILE ?? `${HOME}/.bb/murmur-affinity.jsonl`;
 const AFFINITY_HOURS = Number(ENV.MURMUR_AFFINITY_HOURS ?? 72);
+const replyOverrideHours = () => Number(process.env.MURMUR_REPLY_OVERRIDE_HOURS ?? 6);
 const CANDIDATE_DAYS = Number(ENV.MURMUR_CANDIDATE_DAYS ?? 7);
 
 type InboundSource = { id: string; db: string; self: string; sudoUser?: string };
@@ -93,7 +94,7 @@ const ZONE_BIND_HOURS = Number(ENV.MURMUR_ZONE_BIND_HOURS ?? 72); // привя�
 const QUIET_HOLD = ENV.MURMUR_QUIET_HOLD !== "0";
 // Отбойники автоответчика — не ответ по существу: не закрывают входящее для передачи сессии, резерва и relay.
 // Ночной текст и отпускной (слово Alex 03.11.2026, config.json → vacation.reply_text). Тот же список — в scripts/guarded-send.py.
-const AUTOREPLY_MARKERS = ["вернётся утром", "с вами в Murmur работает JARVIS"];
+const AUTOREPLY_MARKERS = ["вернётся утром", "с вами в Murmur работает JARVIS", "с вами в Murmur работает MiniMooM AGY"];
 const notAutoreply = (col: string) => AUTOREPLY_MARKERS.map((m) => `${col} NOT LIKE '%${m}%'`).join(" AND ");
 // Alex 22.11.2026: Claude inference is unavailable until an explicit restoration.
 // The local model-free MCP relay is independent of inference availability.
@@ -638,16 +639,43 @@ export default async function plugin(bb: BbPluginApi) {
     }
     return { threadId, state: (await raiseThread(threadId)) === "gone" ? "gone" : "raised" };
   }
+  // Активный отправитель (живой не-архивный не-лейн тред), писавший в беседу ПОЗЖЕ самой привязки и
+  // последней активности треда привязки, перехватывает ответы на время replyOverrideHours (по умолчанию 6 ч)
+  // поверх привязок existing/zone, не ломая саму привязку. dedicated остаётся неперебиваемым.
+  function recentSenderOverBinding(b: Binding, recs: AffinityRec[], conv: string, skip: Set<string>): AffinityRec | null {
+    if (b.mode === "dedicated") return null;
+    const rec = affinityFor(recs, conv, skip);
+    if (!rec?.thread || rec.thread === b.threadId || rec.src?.startsWith("moved-from:")) return null;
+    const recAt = Date.parse(rec.at);
+    const windowMs = replyOverrideHours() * 3600 * 1000;
+    if (!Number.isFinite(recAt) || windowMs <= 0 || Date.now() - recAt > windowMs) return null;
+    const key = convKey(conv);
+    const boundAt = Math.max(
+      Date.parse(b.createdAt) || 0,
+      ...recs.filter((r) => r.thread === b.threadId && r.conv && convKey(r.conv) === key).map((r) => Date.parse(r.at) || 0),
+    );
+    return recAt > boundAt ? rec : null;
+  }
   async function resolveRoute(cfg: LanesCfg, conv: string, sender: string, recs?: AffinityRec[]): Promise<Route> {
+    const allRecs = recs ?? (await readAffinity());
+    const skip = laneIds(cfg); const reserve = (await reliability.get()).fallbackThread; if (reserve) skip.add(reserve);
     let b = bindingOf(conv);
     // привязка к сессии зоны временная: истекает через ZONE_BIND_HOURS от последней активности сессии в беседе
     if (b && b.mode === "zone") {
-      const last = Math.max(Date.parse(b.createdAt) || 0, ...((recs ?? (await readAffinity())).filter((r) => r.thread === b!.threadId && r.conv && convKey(r.conv) === convKey(conv)).map((r) => Date.parse(r.at) || 0)));
+      const last = Math.max(Date.parse(b.createdAt) || 0, ...allRecs.filter((r) => r.thread === b!.threadId && r.conv && convKey(r.conv) === convKey(conv)).map((r) => Date.parse(r.at) || 0));
       if (Date.now() - last > ZONE_BIND_HOURS * 3600 * 1000) { db.prepare("DELETE FROM bindings WHERE conversation_id=?").run(b.conversationId); await exportRouter(cfg); b = null; }
     }
-    if (b) return { kind: "bind", threadId: b.threadId, lane: null, laneId: `conv:${b.conversationId}`, rec: null, binding: b };
-    const skip = laneIds(cfg); const reserve = (await reliability.get()).fallbackThread; if (reserve) skip.add(reserve);
-    const rec = affinityFor(recs ?? (await readAffinity()), conv, skip);
+    if (b) {
+      const override = recentSenderOverBinding(b, allRecs, conv, skip);
+      if (override?.thread) {
+        const senderRow = await threadRow(override.thread);
+        if (senderRow && !senderRow.archivedAt && !senderRow.deletedAt && senderRow.providerId !== "claude-code") {
+          return { kind: "session", threadId: override.thread, lane: null, laneId: `session:${override.thread}`, rec: override, binding: b };
+        }
+      }
+      return { kind: "bind", threadId: b.threadId, lane: null, laneId: `conv:${b.conversationId}`, rec: null, binding: b };
+    }
+    const rec = affinityFor(allRecs, conv, skip);
     if (rec?.thread) return { kind: "session", threadId: rec.thread, lane: null, laneId: `session:${rec.thread}`, rec, binding: null };
     const l = pickLane(cfg, conv, sender);
     return { kind: "lane", threadId: l.thread_id ?? null, lane: l, laneId: l.id, rec: null, binding: null };
@@ -739,14 +767,16 @@ export default async function plugin(bb: BbPluginApi) {
         if (route.kind === "bind" && route.threadId && route.binding) {
           const lt = await liveTarget(cfg, conv, route.threadId, route.binding.mode);
           if (lt.state === "moved") return { threadId: lt.threadId, laneId: `session:${lt.threadId}`, kind: "session", relay: !canSendMurmur(await threadRow(lt.threadId)), note: movedNote(lt) };
-          if (lt.state !== "gone") return { threadId: route.threadId, laneId: route.laneId, kind: "bind", relay: !canSendMurmur(await threadRow(route.threadId)), note: lt.state === "raised" ? "тред привязки поднят из архива" : "" };
+          if (lt.state !== "gone") return { threadId: route.threadId, laneId: route.laneId, kind: "bind", relay: !canSendMurmur(await threadRow(route.threadId)), note: lt.state === "raised" ? "тред привязки поднят из архива" : `постоянная привязка ${route.binding.conversationId}` };
           db.prepare("DELETE FROM bindings WHERE conversation_id=?").run(route.binding.conversationId); await exportRouter(cfg);
         }
         if (route.kind === "session" && route.threadId && route.rec) {
           const lt = await liveTarget(cfg, conv, route.threadId);
           if (lt.state === "moved") return { threadId: lt.threadId, laneId: `session:${lt.threadId}`, kind: "session", relay: !canSendMurmur(await threadRow(lt.threadId)), note: movedNote(lt) };
           const relay = !canSendMurmur(await threadRow(route.threadId));
-          if (lt.state !== "gone") return { threadId: route.threadId, laneId: route.laneId, kind: "session", relay, note: `этот тред ${route.rec.src === "relay" ? "отвечал в беседу через лейн" : route.rec.src?.startsWith("claim") ? "закреплён за беседой" : "писал в беседу"} ${msk(route.rec.at)} MSK${lt.state === "raised" ? ", поднят из архива" : ""}` };
+          const action = route.rec.src === "relay" ? "отвечал в беседу через лейн" : route.rec.src?.startsWith("claim") ? "закреплён за беседой" : "писал в беседу";
+          const overNote = route.binding ? ` (ответ перехвачен поверх привязки ${route.binding.threadId} на ${replyOverrideHours()} ч; вернуть раньше — \`bb murmur release ${conv}\`)` : "";
+          if (lt.state !== "gone") return { threadId: route.threadId, laneId: route.laneId, kind: "session", relay, note: `этот тред ${action} ${msk(route.rec.at)} MSK${overNote}${lt.state === "raised" ? ", поднят из архива" : ""}` };
         }
         const l = route.lane ?? pickLane(cfg, conv, sender);
         const threadId = await ensureLaneThread(cfg, l);
@@ -881,12 +911,12 @@ export default async function plugin(bb: BbPluginApi) {
     const last = new Map(lastRows.map((r) => [r.conv, r]));
     const sendersBy = new Map<string, string[]>(); for (const s of senderRows) sendersBy.set(s.conv, [...(sendersBy.get(s.conv) ?? []), s.sender]);
     const conversations: Conversation[] = [];
-    const recs = await readAffinity(); const lanesSet = laneIds(cfg);
+    const recs = await readAffinity(); const lanesSet = laneIds(cfg); const reserve = (await reliability.get()).fallbackThread; if (reserve) lanesSet.add(reserve);
     for (const c of convRows) {
       if (anyMatch(cfg.ignore_conversations, c.id)) continue;
       const l = last.get(c.id); const peers = convPeers(c.id, sendersBy.get(c.id) ?? []);
       const lane = pickLane(cfg, c.id, peers[0] ?? ""); const b = bindingOf(c.id);
-      const rec = b ? null : affinityFor(recs, c.id, lanesSet);
+      const rec = b ? recentSenderOverBinding(b, recs, c.id, lanesSet) : affinityFor(recs, c.id, lanesSet);
       conversations.push({
         id: c.id, kind: convKind(c.id), peers, total: Number(c.total), unread: await unreadCount(c.id), lastRowid: Number(c.last_rowid), lastAt: c.last_at,
         lastSender: l?.sender ?? "", lastDirection: l?.direction ?? "", lastText: (l?.text ?? "").slice(0, 240),
@@ -1136,7 +1166,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const state = !route.threadId ? "треда ещё нет — лейн заспавнит" : !row || row.deletedAt ? "удалён" : row.archivedAt ? archived : "активен";
     const note = route.kind === "bind" ? `привязка ${route.binding?.conversationId} (${route.binding?.mode}) · ${state}`
-      : route.kind === "session" ? `сессия писала ${route.rec ? msk(route.rec.at) : "?"} MSK (${route.rec?.src ?? "hook"}) · «${row?.title ?? "?"}» · ${state}`
+      : route.kind === "session" ? `сессия писала ${route.rec ? msk(route.rec.at) : "?"} MSK (${route.rec?.src ?? "hook"}) · «${row?.title ?? "?"}» · ${state}${route.binding ? ` · перехват поверх привязки ${route.binding.threadId} (${replyOverrideHours()} ч)` : ""}`
       : `лейн по зоне · ${state}`;
     const skip = laneIds(cfg); if (route.threadId) skip.add(route.threadId);
     const candidates = route.kind === "lane" ? await candidateSessions(cfg, conversationId, skip) : [];
@@ -1297,7 +1327,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (cmd === "list") {
           const s = await snapshot();
           if (json) return { exitCode: 0, stdout: JSON.stringify(s.conversations) };
-          return { exitCode: 0, stdout: s.conversations.map((c) => `${c.unread ? "●" : "·"} ${c.id}  [${c.binding ? "тред " + c.binding.threadId : c.session ? "сессия " + c.session.threadId : "лейн " + c.lane}]  ${c.unread} непр./${c.total}  ${msk(c.lastAt)} ${c.lastDirection === "inbound" ? "←" : "→"} ${c.lastSender}: ${c.lastText.slice(0, 80).replace(/\n/g, " ")}`).join("\n") || "бесед нет" };
+          return { exitCode: 0, stdout: s.conversations.map((c) => `${c.unread ? "●" : "·"} ${c.id}  [${c.session ? "сессия " + c.session.threadId + (c.binding ? " поверх " + c.binding.threadId : "") : c.binding ? "тред " + c.binding.threadId : "лейн " + c.lane}]  ${c.unread} непр./${c.total}  ${msk(c.lastAt)} ${c.lastDirection === "inbound" ? "←" : "→"} ${c.lastSender}: ${c.lastText.slice(0, 80).replace(/\n/g, " ")}`).join("\n") || "бесед нет" };
         }
         if (cmd === "show") {
           const conv = rest[0]; if (!conv) return { exitCode: 2, stdout: "", stderr: "нужен <conversation>" };
@@ -1327,7 +1357,9 @@ export default async function plugin(bb: BbPluginApi) {
             await claim(conv, tid, ctx?.threadId && ctx.threadId !== tid ? `claim-by:${ctx.threadId}` : "claim");
             return { exitCode: 0, stdout: `${conv} → сессия ${tid} (на ${AFFINITY_HOURS} ч с последнего исходящего)` };
           }
-          await release(conv, tid); return { exitCode: 0, stdout: `${conv} отпущена → лейн по зоне` };
+          await release(conv, tid);
+          const b = bindingOf(conv);
+          return { exitCode: 0, stdout: b ? `${conv} отпущена → возврат к привязке ${b.threadId}` : `${conv} отпущена → лейн по зоне` };
         }
         if (cmd === "session") {
           const conv = rest[0]; if (!conv || conv.startsWith("--")) return { exitCode: 2, stdout: "", stderr: "bb murmur session <conversation> [--thread <thr_id>] [--note <суть>]" };

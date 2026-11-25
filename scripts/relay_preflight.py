@@ -18,7 +18,7 @@ MURMUR = Path("/opt/lifecoach/murmur")
 TOOL = "mcp__murmur__murmur_send"
 SIGNATURES = {"codex": "Agent-Codex", "claude-code": "JARVIS", "acp-gemini-antigravity": "MiniMooM AGY"}
 # Отбойники автоответчика (ночной и отпускной) — не ответ по существу. Тот же список — AUTOREPLY_MARKERS в server.ts.
-AUTOREPLY_MARKERS = ("вернётся утром", "с вами в Murmur работает JARVIS")
+AUTOREPLY_MARKERS = ("вернётся утром", "с вами в Murmur работает JARVIS", "с вами в Murmur работает MiniMooM AGY")
 # Канон подписи v2 (R-OPS-015): классификатор режима и формат строки живут в одном месте.
 _SIG_SPEC = importlib.util.spec_from_file_location("agent_signature", "/opt/lifecoach/scripts/agent_signature.py")
 agent_signature = importlib.util.module_from_spec(_SIG_SPEC)
