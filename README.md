@@ -43,12 +43,21 @@ bb murmur status
 bb murmur status | list | show <conv> [-n N] | bind <conv> (--self|--new|--thread id) | unbind <conv> | deliver | tell <conv> <текст>
 ```
 
+Для снятия устаревшей паузы одного лейна используется точная привязка к текущему треду:
+
+```sh
+bb murmur resume aim --thread thr_5cth54xpjv --json
+bb murmur route synthetic:aim-resume-canary --from agent-misha --json
+```
+
+`resume` сверяет lane/thread и живость треда, снимает только его hold и запускает обычную проверку ожидающих входящих. Команда не переигрывает историю, не перепривязывает беседы и не отправляет сообщений. Неверный `--thread` оставляет паузу без изменений. `route` — сухая проверка маршрута.
+
 Правка → `bb plugin build . && bb plugin reload murmur`.
 
 ## Устойчивый relay (0.5.0)
 
 Операционные команды и границы — [скилл Murmur](skills/murmur/SKILL.md).
-`relay --check` выполняет тот же путь и все гейты, но не ставит сообщение в транспорт.
+`relay --check` проверяет проект, провайдера, владельца беседы, входящее, историю ответов, согласие и подпись без запуска Claude. Квитанция `validated` означает результат проверки. Отправка из Claude проверяется повторно в его tool server. Доставка из Codex требует подключения собственного защищённого транспорта. На время блокировки Anthropic настройка claudeRelayRestored выключена. Включать её может оператор после подтверждения Alex.
 `outbox` показывает устойчивый msg_id, состояние задания и фактический transport status.
 `enqueued` не означает доставку: квитанция отдельно (`acked`), ответ пира отдельно.
 

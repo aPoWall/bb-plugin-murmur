@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import { createFakePluginHost, makeThreadResponse, makeTurnFailedEvent } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeThreadResponse, makeTurnFailedEvent, makeMessageDispatchHookContext } from "@get-bb/plugin-sdk/testing";
 
 test("rate limit reroutes pending inbound once; approval errors never trigger fallback", async () => {
   const dir = await mkdtemp(`${tmpdir()}/murmur-failover-`);
@@ -33,6 +33,19 @@ test("rate limit reroutes pending inbound once; approval errors never trigger fa
     await harness.behavior.emitThreadEvent("turn.failed",makeTurnFailedEvent({threadId:"thr_old",errorInfo:{category:"rate-limit",message:"quota"}}));
     assert.equal(harness.inspection.sdk.callsTo("threads.send").length,1);
     assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length,0);
+    const hold=db.prepare("SELECT value FROM state WHERE key='paused:fixture'").get().value;
+    const wrong=await harness.behavior.runCli(["resume","fixture","--thread","thr_other"]);
+    assert.equal(wrong.exitCode,1);
+    assert.equal(db.prepare("SELECT value FROM state WHERE key='paused:fixture'").get().value,hold);
+    const resumed=await harness.behavior.runCli(["resume","fixture","--thread","thr_old","--json"]);
+    assert.equal(resumed.exitCode,0,resumed.stderr);
+    assert.equal(JSON.parse(resumed.stdout).heldUntil,0);
+    assert.equal(db.prepare("SELECT value FROM state WHERE key='paused:fixture'").get().value,"0");
+    const gate=await harness.inspection.registrations.hooks["message.dispatch"](makeMessageDispatchHookContext({thread:makeThreadResponse({id:"thr_old"})}));
+    assert.equal(gate.action,"proceed");
+    assert.equal(harness.inspection.sdk.callsTo("threads.send").length,1,"resume must not replay or send");
+    assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length,0);
+
   } finally {
     await harness.lifecycle.dispose();
     source.close();
