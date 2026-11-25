@@ -537,9 +537,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function spawnZoneSession(cfg: LanesCfg, lane: Lane, conv: string, task: string): Promise<string> {
     if (!lane.zone_folder) throw new Error(`у лейна ${lane.id} нет папки зоны (zone_folder в murmur-lanes.json)`);
-    // Zone work can involve production, data or owner decisions: explicit analysis role (or Gemini 4 Neon high for AGY lanes).
+    // Zone work: Neon high for ServerPilot prod infra, Neon medium for AIM/general daily work.
+    const zoneReasoning = lane.id === "serverpilot" ? "high" : "medium";
     const role = lane.provider === "acp-gemini-antigravity"
-      ? await laneExecution({ provider: "acp-gemini-antigravity", model: "gemini-4-neon", reasoning: "high" }, "analysis")
+      ? await laneExecution({ provider: "acp-gemini-antigravity", model: "gemini-4-neon", reasoning: zoneReasoning }, "analysis")
       : await executionRole("analysis");
     const domainSkills = lane.id === "aim" ? ["aimpilot"] : lane.id === "serverpilot" ? ["serverpilot"] : [];
     const startup = startupPrompt(role, domainSkills);
