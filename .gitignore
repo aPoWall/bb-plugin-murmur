@@ -1,4 +1,5 @@
 dist/
 node_modules/
+.bb/
 __pycache__/
 *.pyc

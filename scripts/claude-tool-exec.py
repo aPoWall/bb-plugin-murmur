@@ -15,9 +15,9 @@ def execute(request_file, timeout=100):
     request = json.loads(Path(request_file).read_text())
     env = {**os.environ, "BB_THREAD_ID": request["threadId"],
            "MURMUR_COMPOSER_THREAD": request["threadId"]}
-    process = subprocess.Popen(["claude", "mcp", "serve"], stdin=subprocess.PIPE,
+    process = subprocess.Popen([os.environ.get("MURMUR_CLAUDE_CLI", "claude"), "mcp", "serve"], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               cwd="/opt/lifecoach/vault", env=env)
+                               cwd=os.environ.get("MURMUR_WORKSPACE", os.getcwd()), env=env)
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
     pending = b""

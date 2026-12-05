@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Preserve the existing Codex → ACP producer and additionally kick BB's shared router.
+# Optional convenience wrapper for a distinct source identity.
 set -u
-scripts/murmur-to-acp-producer.sh || true
-BB_MURMUR_SOURCE_AGENT=agent-codex-volt /opt/lifecoach/bb-plugins/bb-plugin-murmur/scripts/murmur-onreceive-bb.sh
-exit 0
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BB_MURMUR_SOURCE_AGENT="${BB_MURMUR_SOURCE_AGENT:-default}" exec "$SCRIPT_DIR/murmur-onreceive-bb.sh"

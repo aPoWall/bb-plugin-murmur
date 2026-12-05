@@ -1,14 +1,32 @@
 {
   "name": "bb-plugin-murmur",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexfrmn/bb-plugin-murmur.git"
+  },
+  "homepage": "https://murmurconnect.com",
+  "keywords": [
+    "bb-plugin",
+    "murmur",
+    "multi-agent",
+    "nats",
+    "mcp",
+    "a2a",
+    "messaging",
+    "e2ee",
+    "routing",
+    "handoff"
+  ],
   "engines": {
     "bb": ">=0.46",
     "bbPluginSdk": ">=0.6.37"
   },
   "bb": {
     "name": "Murmur",
-    "description": "Murmur в BB: беседы, привязки и очередь входящих; командные профили на enrolled hosts или существующие лейны JARVIS.",
+    "description": "Encrypted cross-host agent messaging, shared Team Rooms, and smart inbox routing for BB",
     "branding": {
       "icon": "Radio"
     },
@@ -17,6 +35,17 @@
     "app": "./app.tsx",
     "skills": [
       "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "agents-and-providers",
+    "secondaryCategories": [
+      "tasks-and-workflows",
+      "notifications"
+    ],
+    "screenshots": [
+      "./docs/screenshots/team-mode.png",
+      "./docs/screenshots/router-mode.png"
     ]
   },
   "dependencies": {
@@ -34,15 +63,15 @@
     "better-sqlite3": "^12.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "cron-parser": "^5.5.0",
     "hono": "^4.11.9",
     "tailwind-merge": "^3.4.0",
-    "typescript": "^5.7.0",
-    "cron-parser": "^5.5.0"
+    "typescript": "^5.7.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test:team": "node --experimental-strip-types --test tests/team.test.ts tests/reliability.test.ts",
-    "test:legacy": "node --test tests/failover.test.mjs tests/claude-down.test.mjs",
+    "test:team": "node --experimental-strip-types --test tests/team.test.ts tests/reliability.test.ts tests/prompt-path.test.ts",
+    "test:legacy": "node --test tests/*.test.mjs",
     "build": "bb plugin build ."
   }
 }

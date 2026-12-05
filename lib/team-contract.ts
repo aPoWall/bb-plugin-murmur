@@ -4,7 +4,7 @@ import { z } from "zod";
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/);
 export const routeSchema = z.object({
   id, peerId: z.string().min(1).max(160), conversationId: z.string().min(1).max(500),
-  threadId: z.string().regex(/^thr_[a-zA-Z0-9_-]+$/),
+  threadId: z.string().regex(/^(?:thread-[a-zA-Z0-9-]+|[a-z]+_[a-zA-Z0-9_-]+)$/),
   projectId: z.string().regex(/^proj_[a-zA-Z0-9_-]+$/),
   targetHostId: z.string().min(1),
   since: z.iso.datetime({ offset: true }),

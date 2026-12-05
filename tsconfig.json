@@ -18,6 +18,7 @@
       ]
     },
     "noEmit": true,
+    "allowJs": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": false
   },

@@ -14,7 +14,7 @@
           "peerId": "agent-peer",
           "conversationId": "dm:agent-owner:agent-peer",
           "projectId": "proj_existing",
-          "threadId": "thr_existing",
+          "threadId": "thread-existing",
           "targetHostId": "host_worker",
           "since": "2026-11-03T00:00:00Z",
           "enabled": false,

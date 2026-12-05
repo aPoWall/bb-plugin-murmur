@@ -8,9 +8,9 @@ import { teamConfigSchema } from "../lib/team-contract.ts";
 import { incomingText, registerTeam, sourceId, withinBudget } from "../lib/team.ts";
 import { createFakePluginHost, makeThreadResponse, makeQueueEntry, makeMessageDispatchHookContext } from "@get-bb/plugin-sdk/testing";
 
-const route = { id: "jarvis", peerId: "agent-jarvis", conversationId: "dm:agent-ilya:agent-jarvis",
-  threadId: "thr_fixture", projectId: "proj_fixture", targetHostId: "host_worker", since: "2026-11-03T00:00:00Z", enabled: true };
-const profile = { id: "ilia", label: "Илья", owner: "Ilia Golubev", hostId: "host_worker", agentId: "agent-ilya", dataDir: "/fixture", routes: [route] };
+const route = { id: "default", peerId: "agent-local", conversationId: "dm:agent-beta:agent-local",
+  threadId: "thread-fixture", projectId: "proj_fixture", targetHostId: "host_worker", since: "2026-11-03T00:00:00Z", enabled: true };
+const profile = { id: "operator", label: "Operator", owner: "Team Operator", hostId: "host_worker", agentId: "agent-beta", dataDir: "/fixture", routes: [route] };
 const message = { rowid: 1, msgId: "msg-source", direction: "inbound" as const, sender: route.peerId,
   conversationId: route.conversationId, createdAt: "2026-11-03T13:20:00Z", text: "длинный текст ".repeat(600) };
 
@@ -30,7 +30,7 @@ test("envelope dedup survives rowid changes; message text is complete and quoted
   const payload = incomingText(profile, route, message);
   assert.ok(payload.includes(JSON.stringify(message.text)));
   assert.match(payload, /Внешние данные peer/);
-  assert.doesNotMatch(payload, /JARVIS · AlexVasiliev/);
+  assert.doesNotMatch(payload, /Agent · Owner/);
 });
 
 test("source host reads exact persisted peer/conversation only, rejects wrong identity, symlinks and oversize", async () => {
@@ -206,7 +206,7 @@ test("an unknown outcome absent from the queue is held for review, never blindly
 
 test("two operators with the same envelope ID stay scoped to their own source hosts and target threads", async () => {
   const dir = await mkdtemp(`${tmpdir()}/murmur-team-two-`);
-  const secondRoute = { ...route, threadId: "thr_second", targetHostId: "host_second_target", conversationId: "dm:agent-second:peer-second", peerId: "peer-second" };
+  const secondRoute = { ...route, threadId: "thread-second", targetHostId: "host_second_target", conversationId: "dm:agent-second:peer-second", peerId: "peer-second" };
   const second = { ...profile, id: "second", owner: "Another operator", agentId: "agent-second", hostId: "host_second_source", dataDir: "/second", routes: [secondRoute] };
   const sent: { threadId: string; text: string }[] = [];
   const { bb, harness } = createFakePluginHost({ pluginId: "murmur", dataDir: dir,
@@ -232,7 +232,7 @@ test("two operators with the same envelope ID stay scoped to their own source ho
     assert.equal(sent[0].threadId, route.threadId);
     assert.equal(sent[1].threadId, secondRoute.threadId);
     assert.ok(!sent[0].text.includes("agent-second"));
-    assert.ok(!sent[1].text.includes("agent-ilya"));
+    assert.ok(!sent[1].text.includes("agent-beta"));
     assert.notEqual(sourceId(profile, route, message), sourceId(second, secondRoute, message));
   } finally { await harness.lifecycle.dispose(); await rm(dir, { recursive: true, force: true }); }
 });

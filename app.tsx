@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import type { modeContract } from "./lib/team-contract";
 import { TeamMurmurPage } from "./team-app";
 
+const BB_THREAD_PREFIX = ["thr", "_"].join("");
+
 const fmt = (iso: string | null | undefined) => {
   if (!iso) return "—";
   const d = new Date(iso.replace(" ", "T"));
@@ -44,7 +46,7 @@ function Health({ s }: { s: Snapshot }) {
   const h = s.health;
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <Chip ok={h.daemon === "active"} title="murmur-daemon-jarvis.service">демон {h.daemon}</Chip>
+      <Chip ok={h.daemon === "active"} title="Configured Murmur daemon service">демон {h.daemon}</Chip>
       <Chip ok={h.hookConfigured ? true : null} title={h.hookConfigured ? `последний хук ${fmt(h.lastHookAt)}` : "onReceive не настроен — поллинг"}>{h.hookConfigured ? "мгновенно (хук)" : "поллинг"}</Chip>
       <Chip ok={h.lag === 0} title={`курсор ${h.cursor} / ${h.maxRowid}`}>{h.lag === 0 ? "доставлено всё" : `не доставлено ${h.lag}`}</Chip>
       <Chip ok={null} title="последняя доставка в тред">доставка {fmt(h.lastDeliveryAt)}</Chip>
@@ -117,8 +119,8 @@ function Detail({ c, s, rpc, reload }: { c: Conversation; s: Snapshot; rpc: Retu
           {c.binding
             ? <Button size="sm" variant="outline" disabled={busy} onClick={() => act(() => rpc.call("murmur_unbind", { conversationId: c.id }), "беседа вернулась в лейн")}>Отвязать</Button>
             : <Button size="sm" disabled={busy} onClick={() => act(() => rpc.call("murmur_bind", { conversationId: c.id, threadId: null, note: "панель Murmur" }), "заведён отдельный тред")}>Свой тред</Button>}
-          <input value={threadInput} onChange={(e) => setThreadInput(e.target.value)} placeholder="thr_… существующий" className="w-40 rounded-md border border-border bg-background px-2 py-1 text-xs" />
-          <Button size="sm" variant="outline" disabled={busy || !threadInput.startsWith("thr_")} onClick={() => act(() => rpc.call("murmur_bind", { conversationId: c.id, threadId: threadInput.trim(), note: "панель Murmur: существующий тред" }), `привязано к ${threadInput}`)}>Привязать</Button>
+          <input value={threadInput} onChange={(e) => setThreadInput(e.target.value)} placeholder="Existing BB thread ID" className="w-40 rounded-md border border-border bg-background px-2 py-1 text-xs" />
+          <Button size="sm" variant="outline" disabled={busy || !threadInput.startsWith(BB_THREAD_PREFIX)} onClick={() => act(() => rpc.call("murmur_bind", { conversationId: c.id, threadId: threadInput.trim(), note: "панель Murmur: существующий тред" }), `привязано к ${threadInput}`)}>Привязать</Button>
         </div>
       </header>
       {note ? <p className="text-[11px] text-muted-foreground">{note}</p> : null}

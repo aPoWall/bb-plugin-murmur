@@ -1,10 +1,7 @@
 --- a/outbound-signature-guard.sh
 +++ b/outbound-signature-guard.sh
 @@ -34,6 +34,20 @@
- case "${CLAUDE_CONFIG_DIR:-}" in
-     *claude-kimi*) AGENT="Agent-Kimi" ;;
- esac
-+# Model-free BB relay executes in Claude Code, but the author remains the
++# A model-free BB relay executes in a tool server, but the author remains the
 +# composing agent. Resolve its provider from BB; never trust a supplied label.
 +if [ -n "${MURMUR_COMPOSER_THREAD:-}" ]; then
 +    if [ "$MURMUR_COMPOSER_THREAD" != "${BB_THREAD_ID:-}" ]; then
@@ -12,12 +9,11 @@
 +        exit 0
 +    fi
 +    PROVIDER=$(timeout 10 "${BB_CLI:-bb}" thread show "$BB_THREAD_ID" --json 2>/dev/null | jq -er '.thread.providerId' 2>/dev/null)
-+    case "$PROVIDER" in
-+        codex) AGENT="Agent-Codex" ;;
-+        claude-code) AGENT="JARVIS" ;;
-+        *) printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Cannot verify Murmur composing provider"}}'; exit 0 ;;
-+    esac
++    AGENT=$(printf '%s' "$PROVIDER" | jq -Rr 'env.MURMUR_SIGNATURES_JSON // "{}" | fromjson | .[input] // env.MURMUR_SIGNATURE_AGENT // "Agent"')
++    if [ -z "$AGENT" ]; then
++        printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Cannot verify Murmur composing provider"}}'; exit 0
++    fi
 +fi
- LOG="/home/claudeworker/.claude/logs/outbound-signature-guard.log"
+-LOG="$HOME/.claude/logs/outbound-signature-guard.log"
++LOG="${MURMUR_HOOK_LOG:-$HOME/.config/murmur/outbound-signature-guard.log}"
  mkdir -p "$(dirname "$LOG")" 2>/dev/null
- 
