@@ -41,7 +41,7 @@ test("configured sources keep independent cursors and route to their owners", as
   const providers = { "thread-main": "codex", "thread-relay": "pi", "thread-lane": "codex" };
   const { default: plugin } = await import("../dist/server.js");
   const { bb, harness } = createFakePluginHost({
-    pluginId: "murmur", dataDir: `${dir}/plugin`, settings: {},
+    pluginId: "murmur", dataDir: `${dir}/plugin`, settings: { mode: "legacy" },
     sdk: { threads: {
       get: async ({ threadId }) => makeThreadResponse({ id: threadId, providerId: providers[threadId] ?? "codex", projectId: "proj_fixture", title: threadId }),
       send: async () => ({}),

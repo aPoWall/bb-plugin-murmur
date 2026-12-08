@@ -312,7 +312,7 @@ function fill(t: string, vars: Record<string, string>): string { return Object.e
 
 export default async function plugin(bb: BbPluginApi) {
   const runtime = bb.settings.define({
-    mode: { type: "select", label: "Runtime mode (reload after changing)", options: ["legacy", "team"], default: "legacy" },
+    mode: { type: "select", label: "Runtime mode (reload after changing)", options: ["legacy", "team"], default: "team" },
     teamProfiles: { type: "string", label: "Team profiles (JSON; reload after changing)",
       experimental_multiline: true, default: '{"schemaVersion":1,"profiles":[]}',
       experimental_schema: z.string().refine((text) => {

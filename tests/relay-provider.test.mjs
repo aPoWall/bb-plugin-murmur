@@ -18,7 +18,7 @@ test("Unavailable providers cannot launch a sender or reserve a reply", async ()
   source.prepare("INSERT INTO local_messages VALUES(?,?,?,?,?,?)").run(conv,"inbound-fixture","inbound","agent-fixture","hello",new Date().toISOString());
   const { default: plugin } = await import("../dist/server.js");
   let provider = "codex";
-  const { bb, harness } = createFakePluginHost({ pluginId:"murmur", dataDir:dir+"/plugin",
+  const { bb, harness } = createFakePluginHost({ pluginId:"murmur", dataDir:dir+"/plugin", settings:{mode:"legacy"},
     sdk:{threads:{get:async ({threadId})=>makeThreadResponse({id:threadId, providerId:provider, projectId:"fixture", title:"test"})}} });
   try {
     await plugin(bb);

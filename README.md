@@ -2,6 +2,8 @@
 
 Encrypted [Murmur Connect](https://github.com/alexfrmn/murmur) messaging inside [BB](https://getbb.app): a shared team inbox across enrolled hosts, explicit conversation-to-thread bindings, multi-source routing, quiet hours, provider failover, and guarded replies.
 
+The AI Mindset fork starts in Team Mode with an empty profile list. Its panel groups routes, conversation history and BB queue receipts, and links to the existing owner board. Add an enrolled source and an explicit route before using the BB queue. To select the upstream router, set `mode` to `legacy` and reload the plugin.
+
 ## What is included
 
 - **Team Mode:** explicit profiles and routes, live connection state, full message history, durable queue receipts, and automatic BB queue delivery without a router CLI.

@@ -29,7 +29,7 @@ echo "[{\\"provider\\":\\"claude\\",\\"enabled\\":true,\\"status\\":\\"$s\\",\\"
   const stuck = inbound("dm:agent-local:agent-alpha", "m-stuck");
   const providers = { "thread-claude": "claude-code", "thread-backup": "codex", "thread-lane": "codex" };
   const { default: plugin } = await import("../dist/server.js");
-  const { bb, harness } = createFakePluginHost({ pluginId: "murmur", dataDir: `${dir}/plugin`, settings: { fallbackThread: "thread-backup" },
+  const { bb, harness } = createFakePluginHost({ pluginId: "murmur", dataDir: `${dir}/plugin`, settings: { mode: "legacy", fallbackThread: "thread-backup" },
     sdk: { threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, providerId: providers[threadId] ?? "claude-code", projectId: "proj_fixture", title: threadId }), send: async () => ({}) } } });
   await plugin(bb);
   const db = bb.storage.database();

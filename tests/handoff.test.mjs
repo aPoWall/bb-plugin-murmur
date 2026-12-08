@@ -53,7 +53,7 @@ else: print('{}')
   let fallbackAlive=true; let beforeReleaseChecks=0;
   const providers={"thread-project":"claude-code","thread-infrastructure":"claude-code","thread-general":"claude-code","thread-dedicated":"claude-code","thread-legacy":"claude-code","thread-reserve":"codex"};
   const {default:plugin}=await import("../dist/server.js");
-  let host=createFakePluginHost({pluginId:"murmur",dataDir:`${dir}/plugin`,settings:{fallbackThread:"thread-reserve"},sdk:{threads:{
+  let host=createFakePluginHost({pluginId:"murmur",dataDir:`${dir}/plugin`,settings:{mode:"legacy",fallbackThread:"thread-reserve"},sdk:{threads:{
     get:async({threadId})=>makeThreadResponse({id:threadId,providerId:providers[threadId]??"codex",projectId:"proj_fixture",status:"idle",archivedAt:threadId==="thread-legacy"||threadId==="thread-reserve"&&!fallbackAlive?Date.now():null}),
     send:async()=>({}),queue:{list:queue},queuedMessages:{
       list:async({threadId})=>{const rows=(await queue()).filter(q=>q.threadId===threadId);

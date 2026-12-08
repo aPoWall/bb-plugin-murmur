@@ -17,7 +17,7 @@ test("rate limit reroutes pending inbound once; approval errors never trigger fa
   source.exec("CREATE TABLE local_messages(conversation_id TEXT,msg_id TEXT,direction TEXT,sender TEXT,text TEXT,created_at TEXT)");
   source.prepare("INSERT INTO local_messages VALUES(?,?,?,?,?,?)").run("dm:agent-local:fixture", "inbound-fixture", "inbound", "fixture", "fixture request", new Date().toISOString());
   const { default: plugin } = await import("../dist/server.js");
-  const { bb, harness } = createFakePluginHost({pluginId:"murmur",dataDir:`${dir}/plugin`,settings:{fallbackThread:"thread-backup"},sdk:{threads:{get:async ({threadId})=>makeThreadResponse({id:threadId,providerId:"codex",projectId:"proj_fixture"}),send:async()=>({})}}});
+  const { bb, harness } = createFakePluginHost({pluginId:"murmur",dataDir:`${dir}/plugin`,settings:{mode:"legacy",fallbackThread:"thread-backup"},sdk:{threads:{get:async ({threadId})=>makeThreadResponse({id:threadId,providerId:"codex",projectId:"proj_fixture"}),send:async()=>({})}}});
   await plugin(bb);
   const db=bb.storage.database();
   db.prepare("INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,?,?)").run(1,"dm:agent-local:fixture","fixture","thread-old","fixture","poll",new Date().toISOString(),"delivered",null);

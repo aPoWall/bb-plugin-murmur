@@ -94,7 +94,7 @@ process.exit(1);
   const { bb, harness } = createFakePluginHost({
     pluginId: "murmur",
     dataDir: `${dir}/plugin`,
-    settings: {},
+    settings: { mode: "legacy" },
     sdk: {
       threads: {
         get: async ({ threadId }) => {
