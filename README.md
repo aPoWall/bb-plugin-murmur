@@ -33,7 +33,7 @@ bb plugin install 'git:https://github.com/alexfrmn/bb-plugin-murmur.git@^0.7.0'
 bb plugin install 'git:https://github.com/alexfrmn/bb-plugin-murmur.git@v0.7.0'
 ```
 
-Open the Murmur panel from BB's sidebar. Changing runtime mode or Team profiles requires `bb plugin reload murmur`.
+Open the Murmur Connect panel from BB's sidebar. Changing runtime mode or Team profiles requires `bb plugin reload murmur`.
 
 ## Mode 1: Team Mode (Zero-CLI routing)
 

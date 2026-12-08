@@ -208,5 +208,5 @@ function MurmurRoot() {
   return mode === "team" ? <TeamMurmurPage /> : mode === "legacy" ? <MurmurPage /> : <p className="p-4">Загрузка Murmur…</p>;
 }
 export default definePluginApp((app) => {
-  app.slots.navPanel({ id: "murmur", title: "Murmur", icon: "Radio", path: "murmur", component: MurmurRoot });
+  app.slots.navPanel({ id: "murmur", title: "Murmur Connect", icon: "Radio", path: "murmur", component: MurmurRoot });
 });
