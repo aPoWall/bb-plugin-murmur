@@ -62,3 +62,10 @@ Group conversations use `--via-lane`, which assigns work to an agent rather than
 ## Portable configuration
 
 Public defaults use `~/.murmur` for the daemon store and `~/.config/murmur` for router configuration. Set `MURMUR_SOURCES_JSON` for multiple explicit SQLite sources, including optional per-source `sudoUser`. `MURMUR_NATIVE_ONLY_PEERS` is empty by default. External consent, hooks, owner-transfer grants, signature helper, autoreply markers, and sender paths are configurable environment values; see the repository README for the full reference.
+## Личная панель в выбранном треде
+
+Настройка `desk` принимает JSON с `threadId` и массивом `people`. Каждый контакт
+задаётся через `id` из Murmur People и отображаемое `name`. Пустое значение
+выключает панель. В выбранном треде появятся вкладка Murmur и вход «Решения
+Murmur». Решения и истории людей открываются под действующей авторизацией
+личного веб-борда.

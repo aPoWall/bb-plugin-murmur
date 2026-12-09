@@ -36,7 +36,7 @@ import { z } from "zod";
 import { executionRole, laneExecution, startupPrompt } from "./lib/execution-role";
 import { dedicatedPromptPath, pluginRootPath } from "./lib/prompt-path";
 import { replyId, rateLimited, pauseDeadline, claudeUsable, type PoolAccount } from "./lib/reliability";
-import { modeContract, teamConfigSchema } from "./lib/team-contract";
+import { deskConfigSchema, modeContract, teamConfigSchema } from "./lib/team-contract";
 import { registerTeam } from "./lib/team";
 
 const run = promisify(execFile);
@@ -318,9 +318,22 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: z.string().refine((text) => {
         try { return teamConfigSchema.safeParse(JSON.parse(text)).success; } catch { return false; }
       }, "Invalid team profiles: use the documented schema, unique sources and explicit routes") },
+    desk: { type: "string", label: "Личный тред Murmur и ссылки на контакты (JSON)",
+      experimental_multiline: true, default: "",
+      experimental_schema: z.string().refine((text) => {
+        try { return text === "" || deskConfigSchema.safeParse(JSON.parse(text)).success; } catch { return false; }
+      }, "Укажи threadId и массив people с уникальными id контактов") },
   });
   const selected = await runtime.get();
-  bb.rpc.register(modeContract, { murmur_mode: async () => ({ mode: selected.mode as "legacy" | "team" }) });
+  bb.rpc.register(modeContract, {
+    murmur_mode: async () => ({ mode: selected.mode as "legacy" | "team" }),
+    murmur_desk: async ({ threadId }) => {
+      const { desk } = await runtime.get();
+      if (!desk) return null;
+      const config = deskConfigSchema.safeParse(JSON.parse(desk));
+      return config.success && config.data.threadId === threadId ? config.data : null;
+    },
+  });
   if (selected.mode === "team") return registerTeam(bb, selected.teamProfiles);
   bb.log.info("murmur plugin loaded");
   const reliability = bb.settings.define({
