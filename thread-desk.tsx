@@ -46,11 +46,19 @@ export function ThreadMurmurDesk({ threadId }: DeskProps) {
     <nav aria-label="Люди">
       <h3 className="mb-1 font-medium">Люди</h3>
       <ul className="divide-y divide-border">
-        {config.people.map(({ id, name }) => <li key={id}>
-          <a className="block rounded py-2 hover:bg-accent"
-            href={boardLink({ section: "history", actor: "person:" + id })}
-            target="_blank" rel="noreferrer">{name} ↗</a>
-        </li>)}
+        {config.people.map(({ id, name }) => {
+          const actor = "person:" + id;
+          return <li key={id} className="flex items-center justify-between gap-2">
+            <a className="rounded py-2 hover:bg-accent"
+              href={boardLink({ section: "history", actor })}
+              aria-label={`История · ${name}`}
+              target="_blank" rel="noreferrer">{name} ↗</a>
+            <a className="shrink-0 rounded px-2 py-2 hover:bg-accent"
+              href={boardLink({ section: "contacts", actor })}
+              aria-label={`Связь · ${name}`}
+              target="_blank" rel="noreferrer">Связь ↗</a>
+          </li>;
+        })}
       </ul>
     </nav>
   </section>;
