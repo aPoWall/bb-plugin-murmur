@@ -7,6 +7,7 @@ import type { rpcContract, Snapshot, Conversation, Message } from "./server";
 import { Button } from "@/components/ui/button";
 import type { modeContract } from "./lib/team-contract";
 import { TeamMurmurPage } from "./team-app";
+import { DeskShortcut, ThreadMurmurDesk, deskTab, useDeskVisible } from "./thread-desk";
 
 const BB_THREAD_PREFIX = ["thr", "_"].join("");
 
@@ -209,4 +210,11 @@ function MurmurRoot() {
 }
 export default definePluginApp((app) => {
   app.slots.navPanel({ id: "murmur", title: "Murmur Connect", icon: "Radio", path: "murmur", component: MurmurRoot });
+  app.slots.experimental_tab({
+    ...deskTab, title: "Murmur", icon: "Radio", component: ThreadMurmurDesk, useVisible: useDeskVisible,
+  });
+  app.slots.experimental_threadContextItem({
+    id: "murmur-desk", title: "Решения Murmur", group: "related",
+    banner: { summary: DeskShortcut, useVisible: useDeskVisible },
+  });
 });

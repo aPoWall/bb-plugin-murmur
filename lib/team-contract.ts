@@ -63,8 +63,20 @@ export const hostContract = defineRpcContract({
 });
 export const hostSignals = { changed: { payload: z.object({ profileId: id }).strict() } };
 
+export const deskConfigSchema = z.object({
+  threadId: z.string().regex(/^thr_[a-z0-9]+$/),
+  people: z.array(z.object({
+    id: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,79}$/),
+    name: z.string().trim().min(1).max(80),
+  }).strict()).max(24).refine((people) => new Set(people.map(({ id }) => id)).size === people.length),
+}).strict();
+
 export const modeContract = defineRpcContract({
   murmur_mode: { input: z.null(), output: z.object({ mode: z.enum(["legacy", "team"]) }) },
+  murmur_desk: {
+    input: z.object({ threadId: z.string() }).strict(),
+    output: deskConfigSchema.nullable(),
+  },
 });
 export const teamReceiptSchema = z.object({
   sourceId: z.string(), profileId: z.string(), routeId: z.string(), msgId: z.string(),
